@@ -1,0 +1,26 @@
+# microduck-runtime: installed by install-on-robot.sh from the package's ble/.
+[Unit]
+Description=Phone over Bluetooth LE: drive, commands, wifi setup (microduck-runtime)
+Documentation=file:///opt/robot/ble/duck-ble.py
+After=bluetooth.service robotd.service
+Wants=bluetooth.service
+
+[Service]
+Type=exec
+# root: /dev/uinput, BlueZ's GATT/advertising/agent API, robotd's socket and nmcli all need it.
+# It parses short JSON from paired phones only (every characteristic needs an encrypted link) and
+# forwards an allowlist to robotd; padd, unprivileged, does the driving.
+ExecStartPre=-/sbin/modprobe uinput
+ExecStart=/usr/bin/python3 -I /opt/robot/ble/duck-ble.py
+Restart=always
+RestartSec=3s
+RuntimeDirectory=duck-ble
+RuntimeDirectoryPreserve=yes
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

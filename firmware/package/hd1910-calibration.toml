@@ -1,0 +1,129 @@
+# FeeTech HD-1910 MicroDuck 的舵机标定：每个关节的零位、方向、活动范围，和总线 IMU 的安装方向。
+#
+# 安装到 /etc/robot/feetech-calibration.toml（robotd.toml 的 bus.feetech_calibration）。
+# 这些值由机身决定，与主板无关：HD1910 舵机出厂零位 2048 对应关节零度，装配方向全部为 -1，
+# IMU 是总线上的节点（id 200），装在机身里。数值取自 2026-12-05 实机标定。
+# 换了舵机或改了装配，才需要重新测零位；robotd 从不写舵机的零位寄存器或 EEPROM。
+# install-on-robot.sh 只在没有标定、或现有文件只是旧的格式示例（零位全被注释）时放这一份。
+
+imu_mount = [0.037577263, 0.701353391, -0.035866967, 0.710918372]
+
+[[joint]]
+name = "left_hip_yaw"
+id = 20
+zero = 2048
+direction = -1
+min_deg = -25
+max_deg = 30
+
+[[joint]]
+name = "left_hip_roll"
+id = 21
+zero = 2048
+direction = -1
+min_deg = -22
+max_deg = 22
+
+[[joint]]
+name = "left_hip_pitch"
+id = 22
+zero = 2048
+direction = -1
+min_deg = -90
+max_deg = 90
+
+[[joint]]
+name = "left_knee"
+id = 23
+zero = 2048
+direction = -1
+min_deg = -90
+max_deg = 90
+
+[[joint]]
+name = "left_ankle"
+id = 24
+zero = 2048
+direction = -1
+min_deg = -90
+max_deg = 90
+
+[[joint]]
+name = "neck_pitch"
+id = 30
+zero = 2048
+direction = -1
+min_deg = -90
+max_deg = 60
+
+[[joint]]
+name = "head_pitch"
+id = 31
+zero = 2048
+direction = -1
+min_deg = -90
+max_deg = 90
+
+[[joint]]
+name = "head_yaw"
+id = 32
+zero = 2048
+direction = -1
+min_deg = -170
+max_deg = 170
+
+[[joint]]
+name = "head_roll"
+id = 33
+zero = 2048
+direction = -1
+min_deg = -25
+max_deg = 25
+
+[[joint]]
+name = "mouth"
+id = 34
+zero = 2048
+direction = -1
+min_deg = -5
+max_deg = 30
+
+[[joint]]
+name = "right_hip_yaw"
+id = 10
+zero = 2048
+direction = -1
+min_deg = -30
+max_deg = 25
+
+[[joint]]
+name = "right_hip_roll"
+id = 11
+zero = 2048
+direction = -1
+min_deg = -22
+max_deg = 22
+
+[[joint]]
+name = "right_hip_pitch"
+id = 12
+zero = 2048
+direction = -1
+min_deg = -90
+max_deg = 90
+
+[[joint]]
+name = "right_knee"
+id = 13
+zero = 2048
+direction = -1
+min_deg = -90
+max_deg = 90
+
+[[joint]]
+name = "right_ankle"
+id = 14
+zero = 2048
+direction = -1
+min_deg = -90
+max_deg = 90

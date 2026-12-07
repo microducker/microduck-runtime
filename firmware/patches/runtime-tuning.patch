@@ -1,0 +1,1175 @@
+diff --git a/deploy/robotd.toml b/deploy/robotd.toml
+index 12bd0e73e7a4e5757c6b8142b7c98050c1fc5224..b5f8b18e8c98bb002f9160114fbc2329aa01b8fa 100644
+--- a/deploy/robotd.toml
++++ b/deploy/robotd.toml
+@@ -125,6 +125,11 @@ port = "/dev/ttyS2"
+ # feetech_torque_limit = 1000
+ # feetech_goal_clears_torque_speed = false
+ #
++# FeeTech only. Read the IMU node with its own read after the servos' sync read instead of
++# inside it (one more packet per tick). For buses where the combined read keeps failing its
++# checksum; JoyandAI's OpenMicroDuck runtime reads it this way.
++# feetech_imu_separate_read = false
++#
+ # FeeTech only. The order the control loop's sync read asks the devices in, as bus IDs — the
+ # order they answer in. Absent: the IMU node, then the servos in joint order. Set, it must list
+ # the IMU node and all 15 servos of the calibration exactly once, or robotd will not open the
+diff --git a/duck-control/examples/feetech-measure.rs b/duck-control/examples/feetech-measure.rs
+index 7f98bba3f5074c1390793942011b20d5e1354a28..70716e660fd72a41ab1c12b95c01be7994e6b4ba 100644
+--- a/duck-control/examples/feetech-measure.rs
++++ b/duck-control/examples/feetech-measure.rs
+@@ -165,11 +165,14 @@ fn backend_config(params: &Params, calibration: &Calibration) -> FeetechConfig {
+         speed_unit: bus.feetech_speed_unit,
+         torque_limit: bus.feetech_torque_limit,
+         goal_clears_torque_speed: bus.feetech_goal_clears_torque_speed,
++        imu_separate_read: bus.feetech_imu_separate_read,
+         imu_mount: calibration.imu_mount,
+         kp: bus.feetech_kp,
+         kd: bus.feetech_kd,
+         kp_limp: bus.feetech_kp_limp,
+         limp_gain: params.safety.gain_limp,
++        kp_boost: bus.feetech_kp_boost,
++        boost_above: params.policy.gain,
+     }
+ }
+ 
+diff --git a/duck-control/examples/feetech-regs.rs b/duck-control/examples/feetech-regs.rs
+index 0ecac178428e18e7e16313877ac8be011d2ac7e5..5cee282f57518a46a2ecd7a988069873f6ab961f 100644
+--- a/duck-control/examples/feetech-regs.rs
++++ b/duck-control/examples/feetech-regs.rs
+@@ -83,11 +83,14 @@ fn run(config: &Path, json: bool) -> Result<(), String> {
+         speed_unit: bus.feetech_speed_unit,
+         torque_limit: None,
+         goal_clears_torque_speed: false,
++        imu_separate_read: false,
+         imu_mount: calibration.imu_mount,
+         kp: bus.feetech_kp,
+         kd: bus.feetech_kd,
+         kp_limp: bus.feetech_kp_limp,
+         limp_gain: params.safety.gain_limp,
++        kp_boost: bus.feetech_kp_boost,
++        boost_above: params.policy.gain,
+     };
+     let ids = backend.joints.map(|j| j.id);
+     let mut io = FeetechIo::open(&bus.port, backend).map_err(|e| e.to_string())?;
+diff --git a/duck-control/src/feetech.rs b/duck-control/src/feetech.rs
+index 9b1119c20711e07bdbef29bdec035a2f6fdc7afe..0b46cbcb4ad22f24a48545fc41acb7ea8394ce81 100644
+--- a/duck-control/src/feetech.rs
++++ b/duck-control/src/feetech.rs
+@@ -228,6 +228,11 @@ pub struct FeetechConfig {
+     /// Send each target as six bytes from 42 — the position, then goal torque and goal speed as
+     /// zero — instead of the position alone. See [`GOAL_TORQUE_ADDR`].
+     pub goal_clears_torque_speed: bool,
++    /// Read the IMU node with its own unicast read after the servos' sync read, instead of
++    /// inside it. JoyandAI's OpenMicroDuck runtime (Apache-2.0, `duck-control/src/ftbus.rs`,
++    /// 2026-10-03) found TTL buses where the IMU node and the servos pass when read apart but
++    /// fail checksums together in one sync read. One more packet per tick.
++    pub imu_separate_read: bool,
+     /// Sensor→trunk rotation for [`SflpDecoder`], scalar-first.
+     pub imu_mount: [f64; 4],
+     /// P and D written to every servo: what the policy was trained against.
+@@ -238,6 +243,11 @@ pub struct FeetechConfig {
+     /// The XL330-scale gain at or below which [`RobotIo::set_gain`] means "limp" —
+     /// `safety.gain_limp`. See [`feetech_gain`].
+     pub limp_gain: u16,
++    /// P for a gain above [`Self::boost_above`] — a one-shot asking to be stiffer than the gait.
++    /// `None`: those get `kp` too.
++    pub kp_boost: Option<u8>,
++    /// The XL330-scale gain above which `kp_boost` applies: `policy.gain`, the running gain.
++    pub boost_above: u16,
+ }
+ 
+ /// The IDs of the tick's sync read, in wire order: `config.read_order` when it is set, else the
+@@ -305,8 +315,22 @@ pub struct FoundRegisters {
+ /// stiffnesses the policy never saw, so there are exactly two answers: limp, or what training
+ /// used. Limp is anything at or below the configured limp gain; everything else is `kp`, so
+ /// standing does not run at the limp gain just because it is not the walking gain.
+-pub fn feetech_gain(requested: u16, limp_gain: u16, kp: u8, kp_limp: u8) -> u8 {
+-    if requested <= limp_gain { kp_limp } else { kp }
++///
++/// A third answer, only when `boost` is given as `(above, p)`: a request above the running gain
++/// — a one-shot with a `gain_ratio` above 1 — gets `p`. HD1910 (2026-12-05): the roulade rolls
++/// over at P 6 and stalls at P 5.
++pub fn feetech_gain(
++    requested: u16,
++    limp_gain: u16,
++    kp: u8,
++    kp_limp: u8,
++    boost: Option<(u16, u8)>,
++) -> u8 {
++    match boost {
++        _ if requested <= limp_gain => kp_limp,
++        Some((above, p)) if requested > above => p,
++        _ => kp,
++    }
+ }
+ 
+ /// Sign and magnitude → signed: bit 15 is the sign, bits 0–14 the size (`HLSCL::ReadPos`).
+@@ -1020,6 +1044,9 @@ impl FeetechIo {
+     /// so a read that fails — or is refused — leaves the IMU tracker, the cached slow sensors
+     /// and the status journal as the last good read left them.
+     fn fetch(&mut self) -> Result<Fetched> {
++        if self.config.imu_separate_read {
++            return self.fetch_apart();
++        }
+         // The variant that keeps each reply's error byte: the same framing and parsing in
+         // `rustypot` (one `read_status_packet` per id), and the byte is the servo's own state.
+         let replies = self
+@@ -1053,6 +1080,40 @@ impl FeetechIo {
+         Ok((imu_block, samples, reply_status))
+     }
+ 
++    /// [`Self::fetch`] with the IMU node out of the sync read: the servos first, in
++    /// `servo_read_ids` order, then one unicast read of the IMU node's block at the same
++    /// address and length. A unicast reply carries no error byte here, so the IMU node's
++    /// status is reported as 0.
++    fn fetch_apart(&mut self) -> Result<Fetched> {
++        let replies = self
++            .controller
++            .sync_read_raw_data_with_error(&self.servo_read_ids, FEEDBACK_ADDR, FEEDBACK_LEN)
++            .map_err(|e| IoError::Bus(format!("servo sync_read: {e}")))?;
++        let (blocks, wire_status): (Vec<Vec<u8>>, Vec<u8>) =
++            replies.into_iter().map(|(b, e)| (b, e.byte())).unzip();
++        if blocks.len() != NUM_JOINTS {
++            return Err(IoError::ShortRead {
++                what: "servo sync_read blocks",
++                expected: NUM_JOINTS,
++                got: blocks.len(),
++            });
++        }
++        let imu_raw = self
++            .controller
++            .read_raw_data(self.config.imu_id, FEEDBACK_ADDR, FEEDBACK_LEN)
++            .map_err(|e| IoError::Bus(format!("imu {} read: {e}", self.config.imu_id)))?;
++        let imu_block = Ft6Block::parse(&imu_raw)
++            .map_err(|e| IoError::Bus(format!("imu {}: {e}", self.config.imu_id)))?;
++        let mut samples = Vec::with_capacity(NUM_JOINTS);
++        let mut reply_status = Vec::with_capacity(NUM_JOINTS + 1);
++        reply_status.push(0);
++        for (joint, &at) in self.config.joints.iter().zip(&self.joint_at_servo) {
++            samples.push(decode_servo_block(&blocks[at], joint, self.config.speed_unit)?);
++            reply_status.push(wire_status[at]);
++        }
++        Ok((imu_block, samples, reply_status))
++    }
++
+     /// Remember a read that is being used, and turn it into the loop's sample.
+     fn commit(
+         &mut self,
+@@ -1233,6 +1294,7 @@ impl RobotIo for FeetechIo {
+             self.config.limp_gain,
+             self.config.kp,
+             self.config.kp_limp,
++            self.config.kp_boost.map(|p| (self.config.boost_above, p)),
+         );
+         self.wanted_p = want;
+         if !self.armed {
+@@ -1625,14 +1687,26 @@ mod tests {
+     #[test]
+     fn the_gain_is_trained_or_limp() {
+         let (limp_gain, kp, kp_limp) = (50, 5, 1);
+-        assert_eq!(feetech_gain(200, limp_gain, kp, kp_limp), kp, "walking");
++        assert_eq!(feetech_gain(200, limp_gain, kp, kp_limp, None), kp, "walking");
+         assert_eq!(
+-            feetech_gain(160, limp_gain, kp, kp_limp),
++            feetech_gain(160, limp_gain, kp, kp_limp, None),
+             kp,
+             "standing, re-posing"
+         );
+-        assert_eq!(feetech_gain(51, limp_gain, kp, kp_limp), kp);
+-        assert_eq!(feetech_gain(50, limp_gain, kp, kp_limp), kp_limp, "limp");
+-        assert_eq!(feetech_gain(0, limp_gain, kp, kp_limp), kp_limp);
++        assert_eq!(feetech_gain(51, limp_gain, kp, kp_limp, None), kp);
++        assert_eq!(feetech_gain(50, limp_gain, kp, kp_limp, None), kp_limp, "limp");
++        assert_eq!(feetech_gain(0, limp_gain, kp, kp_limp, None), kp_limp);
++    }
++
++    /// The boost is a third answer only for a request above the running gain, and limp still
++    /// wins below the limp gain.
++    #[test]
++    fn a_gain_above_the_running_one_gets_the_boost() {
++        let boost = Some((200, 6));
++        assert_eq!(feetech_gain(240, 50, 5, 1, boost), 6, "roulade at gain_ratio 1.2");
++        assert_eq!(feetech_gain(200, 50, 5, 1, boost), 5, "walking");
++        assert_eq!(feetech_gain(160, 50, 5, 1, boost), 5, "standing");
++        assert_eq!(feetech_gain(40, 50, 5, 1, boost), 1, "limp");
++        assert_eq!(feetech_gain(240, 50, 5, 1, None), 5, "no boost configured");
+     }
+ }
+diff --git a/duck-control/src/feetech/bus_tests.rs b/duck-control/src/feetech/bus_tests.rs
+index 62a02a81142be78755fab619b5219586f9e2b5b5..acd1dacb038dacde89772f80ae5230586ed40b27 100644
+--- a/duck-control/src/feetech/bus_tests.rs
++++ b/duck-control/src/feetech/bus_tests.rs
+@@ -49,11 +49,14 @@ fn config() -> FeetechConfig {
+         speed_unit: 50.0,
+         torque_limit: None,
+         goal_clears_torque_speed: false,
++        imu_separate_read: false,
+         imu_mount: [1.0, 0.0, 0.0, 0.0],
+         kp: KP,
+         kd: KD,
+         kp_limp: KP_LIMP,
+         limp_gain: 50,
++        kp_boost: None,
++        boost_above: 200,
+     }
+ }
+ 
+@@ -1416,6 +1419,7 @@ fn a_configured_torque_limit_and_cleared_goal_block_reach_every_servo() {
+     let cfg = FeetechConfig {
+         torque_limit: Some(1000),
+         goal_clears_torque_speed: true,
++        imu_separate_read: false,
+         ..config()
+     };
+     let mut io = FeetechIo::with_port(bus.port(), cfg.clone());
+@@ -1484,3 +1488,32 @@ fn a_servo_that_does_not_take_the_torque_limit_keeps_every_servo_limp() {
+         assert_eq!(bus.device(other, |d| d.regs[TORQUE]), 0, "servo {other}");
+     }
+ }
++
++/// `imu_separate_read`: the servos come from their own sync read and the IMU node from a
++/// unicast read, and the tick decodes exactly as the combined read does.
++#[test]
++fn a_separate_imu_read_decodes_the_same_tick() {
++    let bus = bus();
++    let mut io = FeetechIo::with_port(
++        bus.port(),
++        FeetechConfig {
++            imu_separate_read: true,
++            ..config()
++        },
++    );
++    startup(&mut io);
++    for (joint, &id) in SERVO_IDS.iter().enumerate() {
++        let j = joint as i32;
++        bus.device(id, |d| d.set_word(POS, to_sign_magnitude(zero(joint) + 25 * j)));
++    }
++    let s = io.read().unwrap();
++    let step = 2.0 * PI / 4096.0;
++    for joint in 0..NUM_JOINTS {
++        let sign = if direction(joint) == Direction::Reversed { -1.0 } else { 1.0 };
++        assert!(
++            (s.positions[joint] - sign * f64::from(25 * joint as i32) * step).abs() < 1e-12,
++            "{joint}"
++        );
++    }
++    assert!(is_current(&bus, &s, &mut shadow()));
++}
+diff --git a/duck-control/src/policy.rs b/duck-control/src/policy.rs
+index 17a5a976340fe5c013959396732c9a36d109a7d2..a0fa019559cc04d1f7b7b523898eade2a843d4c4 100644
+--- a/duck-control/src/policy.rs
++++ b/duck-control/src/policy.rs
+@@ -209,6 +209,10 @@ pub enum Net {
+     Stand,
+     /// Commanded sit↔stand: the twist `vx` slot carries a posture flag, 1 = sit, 0 = stand.
+     SitStand,
++    /// The rise out of the seat (flag 0) on a network of its own, when one is loaded; otherwise
++    /// the sitstand network rises as before. HD1910 (2026-12-06): a sitstand retrained to sit
++    /// without throwing its head stood up badly on the robot, while the old one stands well.
++    SitStandRise,
+     /// Phase-scripted ground pick; the twist slots carry `[cos φ, sin φ, 0]`.
+     GroundPick,
+     /// A one-shot skill, by its index in [`PolicyPaths::skills`].
+@@ -227,6 +231,8 @@ pub struct PolicyPaths {
+     pub walk: PathBuf,
+     pub stand: Option<PathBuf>,
+     pub sitstand: Option<PathBuf>,
++    /// Rises out of the seat in place of `sitstand`; only used when `sitstand` is loaded.
++    pub sitstand_rise: Option<PathBuf>,
+     pub ground_pick: Option<PathBuf>,
+     /// One-shot skills, in the priority order the caller wants them considered. Each is
+     /// selected only by an explicit request, so an empty list is a robot with no tricks rather
+@@ -243,6 +249,7 @@ pub struct Policy {
+     walk: Network,
+     stand: Option<Network>,
+     sitstand: Option<Network>,
++    sitstand_rise: Option<Network>,
+     ground_pick: Option<Network>,
+     skills: Vec<Network>,
+     standing_threshold: f64,
+@@ -286,6 +293,7 @@ impl Policy {
+                 walk: open_warm(&paths.walk, &zero)?,
+                 stand: open_opt(&paths.stand, &zero)?,
+                 sitstand: open_opt(&paths.sitstand, &zero)?,
++                sitstand_rise: open_opt(&paths.sitstand_rise, &zero)?,
+                 ground_pick: open_opt(&paths.ground_pick, &zero)?,
+                 skills: paths
+                     .skills
+@@ -344,7 +352,8 @@ impl Policy {
+         // the walking network on every tick.
+         let net = match net {
+             Net::Stand if self.stand.is_none() => Net::Walk,
+-            Net::SitStand if self.sitstand.is_none() => Net::Walk,
++            Net::SitStand | Net::SitStandRise if self.sitstand.is_none() => Net::Walk,
++            Net::SitStandRise if self.sitstand_rise.is_none() => Net::SitStand,
+             Net::GroundPick if self.ground_pick.is_none() => Net::Walk,
+             Net::Skill(i) if i >= self.skills.len() => Net::Walk,
+             net => net,
+@@ -354,6 +363,7 @@ impl Policy {
+             Net::Walk => &mut self.walk,
+             Net::Stand => self.stand.as_mut().unwrap(),
+             Net::SitStand => self.sitstand.as_mut().unwrap(),
++            Net::SitStandRise => self.sitstand_rise.as_mut().unwrap(),
+             Net::GroundPick => self.ground_pick.as_mut().unwrap(),
+             Net::Skill(i) => &mut self.skills[i],
+         };
+@@ -383,6 +393,7 @@ impl Policy {
+             Net::Walk => Some(&mut self.walk),
+             Net::Stand => self.stand.as_mut(),
+             Net::SitStand => self.sitstand.as_mut(),
++            Net::SitStandRise => self.sitstand_rise.as_mut(),
+             Net::GroundPick => self.ground_pick.as_mut(),
+             Net::Skill(i) => self.skills.get_mut(i),
+         };
+@@ -390,6 +401,7 @@ impl Policy {
+             Net::Walk => Some(&from.walk),
+             Net::Stand => from.stand.as_ref(),
+             Net::SitStand => from.sitstand.as_ref(),
++            Net::SitStandRise => from.sitstand_rise.as_ref(),
+             Net::GroundPick => from.ground_pick.as_ref(),
+             Net::Skill(i) => from.skills.get(i),
+         };
+@@ -421,6 +433,7 @@ impl Policy {
+             .stand
+             .iter_mut()
+             .chain(self.sitstand.iter_mut())
++            .chain(self.sitstand_rise.iter_mut())
+             .chain(self.ground_pick.iter_mut())
+             .chain(self.skills.iter_mut())
+         {
+diff --git a/robotd-params/src/lib.rs b/robotd-params/src/lib.rs
+index 778a3b66936a6d5e61aec7a30d002ceb5e2052fb..39dbc90097dd6fe8c794d1e1bd395434813179cd 100644
+--- a/robotd-params/src/lib.rs
++++ b/robotd-params/src/lib.rs
+@@ -2006,6 +2006,10 @@ pub struct PolicyParams {
+     /// Commanded sit↔stand (posture flag in the twist `vx` slot). Sit toggle and the shutdown
+     /// sit both need it.
+     pub sitstand: Option<PathBuf>,
++    /// Rises out of the seat in place of `sitstand` (which still sits down and holds the seat);
++    /// unset, `sitstand` rises too. HD1910 (2026-12-06): the retrained sitstand sits without
++    /// throwing its head but stands up badly on the robot; the old one stands up well.
++    pub sitstand_rise: Option<PathBuf>,
+     /// Phase-scripted ground pick. In roller mode this slot holds the crouch.
+     pub ground_pick: Option<PathBuf>,
+     pub kick_left: Option<PathBuf>,
+@@ -2027,6 +2031,25 @@ pub struct PolicyParams {
+     pub head_lowpass: Option<f64>,
+     /// Same, for the ten leg joints. Walking default 0.7.
+     pub legs_lowpass: Option<f64>,
++    /// First-order low-pass on the gyro the policy observes, weight of the new sample per
++    /// 20 ms tick (`1.0` or absent = pass-through, as before). HD1910 test knob (2026-12-04):
++    /// the XGO Duck runtime smooths gyro and joint velocity before inference.
++    pub obs_gyro_alpha: Option<f64>,
++    /// Same, for the observed joint velocities.
++    pub obs_vel_alpha: Option<f64>,
++    /// Action scale for the walking network while it holds the robot still (twist inside the
++    /// standing threshold, trunk upright); absent keeps `action_scale`. HD1910 (2026-12-04):
++    /// 0.7 stops the standing oscillation, but only while standing so walking keeps full scale.
++    pub walk_standing_scale: Option<f64>,
++    /// Use the standing network only to get up: it takes over once the trunk tilts past about
++    /// 35° (a fall) and hands back to the walking network after the trunk has been upright
++    /// (within 15°) for a second. Standing still is the walking network's. HD1910 (2026-12-05):
++    /// alpha_stand gets the robot up off its back where velstand cannot, but shakes standing.
++    pub stand_for_rising_only: bool,
++    /// Whether the legs/head low-pass also smooths the one-shot skills (roulade, kicks). Default
++    /// true, as before. HD1910 (2026-12-05): the roulade needs every bit of its first half-second
++    /// and was tested rolling over with the low-pass off.
++    pub skill_lowpass: bool,
+     /// One ground-pick cycle, seconds. The move ends at the set's `end_phase` (70% of the
+     /// cycle, as the prototype does). Absent resolves from the installed set's phase-encoded
+     /// entry for this mode, else 4.0 walking, 3.0 roller (the crouch).
+@@ -2315,6 +2338,9 @@ pub struct SetPolicy {
+     pub chain: bool,
+     /// Scales raw output into a joint offset, when this policy wants its own.
+     pub action_scale: Option<f64>,
++    /// Multiplier on the running gain while this one-shot runs, when it wants its own. On a
++    /// FeeTech bus a ratio above 1 selects `bus.feetech_kp_boost` (when set).
++    pub gain_ratio: Option<f64>,
+     /// Seconds a perpetual policy needs to get back to its idle command — or, for the sit↔stand,
+     /// how long the rise on posture flag 0 gets before the gait takes over.
+     pub unwind_s: Option<f64>,
+@@ -2546,7 +2572,7 @@ fn builtin_skills(manifest: Option<&SetManifest>) -> Vec<SkillDef> {
+                     unwind_s: p.unwind_s.unwrap_or(0.0),
+                     params: SkillOverrides {
+                         action_scale: p.action_scale,
+-                        ..Default::default()
++                        gain_ratio: p.gain_ratio,
+                     },
+                     ..Default::default()
+                 })
+@@ -2689,6 +2715,7 @@ pub struct ResolvedPolicy {
+     pub walk: PathBuf,
+     pub stand: Option<PathBuf>,
+     pub sitstand: Option<PathBuf>,
++    pub sitstand_rise: Option<PathBuf>,
+     pub ground_pick: Option<PathBuf>,
+     pub kick_left: Option<PathBuf>,
+     pub kick_right: Option<PathBuf>,
+@@ -2699,6 +2726,11 @@ pub struct ResolvedPolicy {
+     pub gain: u16,
+     pub head_lowpass: Option<f64>,
+     pub legs_lowpass: Option<f64>,
++    pub obs_gyro_alpha: Option<f64>,
++    pub obs_vel_alpha: Option<f64>,
++    pub walk_standing_scale: Option<f64>,
++    pub stand_for_rising_only: bool,
++    pub skill_lowpass: bool,
+     pub ground_pick_period: f64,
+     /// Fraction of the cycle at which the ground pick hands back.
+     pub ground_pick_end_phase: f64,
+@@ -2916,6 +2948,7 @@ impl PolicyParams {
+                 .unwrap_or_else(|| PathBuf::from(POLICY_DIR).join(walk_default)),
+             stand: path(&self.stand, stand),
+             sitstand: path(&self.sitstand, sitstand),
++            sitstand_rise: path(&self.sitstand_rise, None),
+             ground_pick: path(&self.ground_pick, ground_pick),
+             kick_left: skill_file("kick_left"),
+             kick_right: skill_file("kick_right"),
+@@ -2929,6 +2962,11 @@ impl PolicyParams {
+             gain: self.gain,
+             head_lowpass: Some(self.head_lowpass.unwrap_or(0.5)).filter(|a| *a < 1.0),
+             legs_lowpass: Some(self.legs_lowpass.unwrap_or(0.7)).filter(|a| *a < 1.0),
++            obs_gyro_alpha: self.obs_gyro_alpha.filter(|a| *a < 1.0),
++            obs_vel_alpha: self.obs_vel_alpha.filter(|a| *a < 1.0),
++            walk_standing_scale: self.walk_standing_scale.filter(|s| *s > 0.0),
++            stand_for_rising_only: self.stand_for_rising_only,
++            skill_lowpass: self.skill_lowpass,
+             ground_pick_period: self
+                 .ground_pick_period
+                 .or(pick.map(|t| t.period_s))
+@@ -3047,6 +3085,7 @@ impl Default for PolicyParams {
+             walk: None,
+             stand: None,
+             sitstand: None,
++            sitstand_rise: None,
+             ground_pick: None,
+             kick_left: None,
+             kick_right: None,
+@@ -3058,6 +3097,11 @@ impl Default for PolicyParams {
+             gain: 200,
+             head_lowpass: None,
+             legs_lowpass: None,
++            obs_gyro_alpha: None,
++            obs_vel_alpha: None,
++            walk_standing_scale: None,
++            stand_for_rising_only: false,
++            skill_lowpass: true,
+             ground_pick_period: None,
+             ground_pick_action_scale: None,
+             ground_pick_gain_ratio: 1.0,
+@@ -3169,6 +3213,11 @@ pub struct Bus {
+     /// FeeTech only: the P gain while the robot yields — whenever the loop asks for
+     /// `safety.gain_limp` or less. Every other gain the loop asks for is `feetech_kp`.
+     pub feetech_kp_limp: u8,
++    /// FeeTech only: the P gain for a gain above `policy.gain` — a one-shot whose `gain_ratio` is
++    /// above 1, the roulade in the HD1910 set. Absent: those run at `feetech_kp` like everything
++    /// else. HD1910 (2026-12-05): the roulade stalls face-down at P 5 and rolls over at P 6, while
++    /// P 6 makes standing oscillate, so only the roll gets it.
++    pub feetech_kp_boost: Option<u8>,
+     /// FeeTech only: the IMU node's bus ID.
+     pub feetech_imu_id: u8,
+     /// FeeTech only: the order the tick's sync read asks the devices in, as bus IDs. Empty —
+@@ -3188,6 +3237,9 @@ pub struct Bus {
+     /// (44) and goal speed (46) as zero — rather than the position alone, which leaves those
+     /// two holding whatever the servo powered up with.
+     pub feetech_goal_clears_torque_speed: bool,
++    /// FeeTech only: read the IMU node (`feetech_imu_id`) with its own read after the servos'
++    /// sync read rather than inside it. Default off: one combined read.
++    pub feetech_imu_separate_read: bool,
+ }
+ 
+ impl Bus {
+@@ -3214,6 +3266,12 @@ impl Bus {
+                     "must be above 0: a servo at P 0 holds nothing",
+                 ));
+             }
++            if self.feetech_kp_boost.is_some_and(|b| b < self.feetech_kp) {
++                return Some((
++                    "feetech_kp_boost",
++                    "must not be below feetech_kp: the boost is the stiffer of the two",
++                ));
++            }
+             if self.feetech_kp_limp > self.feetech_kp {
+                 return Some((
+                     "feetech_kp_limp",
+@@ -3380,11 +3438,13 @@ impl Default for Bus {
+             feetech_kp: 5,
+             feetech_kd: 0,
+             feetech_kp_limp: 1,
++            feetech_kp_boost: None,
+             feetech_imu_id: 200,
+             feetech_read_order: Vec::new(),
+             feetech_speed_unit: 50.0,
+             feetech_torque_limit: None,
+             feetech_goal_clears_torque_speed: false,
++            feetech_imu_separate_read: false,
+         }
+     }
+ }
+@@ -4243,6 +4303,25 @@ mod tests {
+         );
+     }
+ 
++    /// A set entry's own `gain_ratio` reaches the skill, as its `action_scale` does — how the
++    /// HD1910 roulade asks for `bus.feetech_kp_boost`.
++    #[test]
++    fn a_set_entry_carries_its_gain_ratio_to_the_skill() {
++        let manifest: super::SetManifest = serde_json::from_value(serde_json::json!({
++            "policies": [
++                { "file": "roulade.onnx", "kind": "episodic", "duration_s": 3.0,
++                  "action_scale": 1.0, "gain_ratio": 1.2 },
++                { "file": "ball_kick_left.onnx", "name": "kick_left",
++                  "kind": "episodic", "duration_s": 1.5 }
++            ]
++        }))
++        .unwrap();
++        let skills = super::builtin_skills(Some(&manifest));
++        assert_eq!(skills[0].params.gain_ratio, Some(1.2));
++        assert_eq!(skills[0].params.action_scale, Some(1.0));
++        assert_eq!(skills[1].params.gain_ratio, None);
++    }
++
+     /// An official set entry says its pose the way a single-policy repo does, and the skill
+     /// carries it; an entry that says nothing, or prose, is standing.
+     #[test]
+@@ -5831,6 +5910,7 @@ mod tests {
+                 b.feetech_speed_unit,
+                 b.feetech_torque_limit,
+                 b.feetech_goal_clears_torque_speed,
++                b.feetech_imu_separate_read,
+             )
+         };
+         assert_eq!(feetech(&from_file.bus), feetech(&built_in.bus));
+diff --git a/robotd-params/src/registry.rs b/robotd-params/src/registry.rs
+index 64fdaa76fd6d0f1fb01d435d098d2483bccf4ac7..f36d13d13bc8008388ff7bc430ffa6c139d38c3b 100644
+--- a/robotd-params/src/registry.rs
++++ b/robotd-params/src/registry.rs
+@@ -182,6 +182,11 @@ pub const REGISTRY: &[Entry] = &[
+         Kind::Integer,
+         "FeeTech: P gain while the robot yields after a fall",
+     ),
++    entry(
++        "bus.feetech_kp_boost",
++        Kind::OptionalInteger,
++        "FeeTech: P gain for a skill whose gain ratio is above 1 (the roulade); unset is feetech_kp",
++    ),
+     entry(
+         "bus.feetech_imu_id",
+         Kind::Integer,
+@@ -202,6 +207,11 @@ pub const REGISTRY: &[Entry] = &[
+         Kind::Bool,
+         "FeeTech: send goal torque and goal speed as zero with every target",
+     ),
++    entry(
++        "bus.feetech_imu_separate_read",
++        Kind::Bool,
++        "FeeTech: read the IMU node with its own read after the servos' sync read",
++    ),
+     entry(
+         "bus.feetech_read_order",
+         Kind::IntegerList,
+@@ -282,6 +292,11 @@ pub const REGISTRY: &[Entry] = &[
+         Kind::OptionalPath,
+         "Sit/stand policy; sit toggle and shutdown sit need it",
+     ),
++    entry(
++        "policy.sitstand_rise",
++        Kind::OptionalPath,
++        "Rises out of the seat in place of the sit/stand policy; unset = the sit/stand policy rises",
++    ),
+     entry(
+         "policy.ground_pick",
+         Kind::OptionalPath,
+@@ -320,6 +335,31 @@ pub const REGISTRY: &[Entry] = &[
+         Kind::OptionalFloat,
+         "Low-pass on leg targets; walking default 0.7",
+     ),
++    entry(
++        "policy.obs_gyro_alpha",
++        Kind::OptionalFloat,
++        "Low-pass on the observed gyro, new-sample weight per tick; unset is off",
++    ),
++    entry(
++        "policy.obs_vel_alpha",
++        Kind::OptionalFloat,
++        "Low-pass on the observed joint velocities, new-sample weight per tick; unset is off",
++    ),
++    entry(
++        "policy.walk_standing_scale",
++        Kind::OptionalFloat,
++        "Action scale of the walking network while standing still and upright; unset is action_scale",
++    ),
++    entry(
++        "policy.stand_for_rising_only",
++        Kind::Bool,
++        "Run the standing network only to get up after a fall; standing still stays on the walking network",
++    ),
++    entry(
++        "policy.skill_lowpass",
++        Kind::Bool,
++        "Whether the legs/head low-pass also smooths the one-shot skills (roulade, kicks)",
++    ),
+     entry(
+         "policy.ground_pick_period",
+         Kind::OptionalFloat,
+diff --git a/robotd/src/control.rs b/robotd/src/control.rs
+index 05073b57da25f4872605b5af1a8e46743add9bd1..216d52bf7b437fdef670ac2e18bcd6bc0f1d1ece 100644
+--- a/robotd/src/control.rs
++++ b/robotd/src/control.rs
+@@ -149,6 +149,67 @@ pub struct Tuning {
+     pub head_lowpass: Option<f64>,
+     /// Same, for the ten leg joints. Trained with 0.7.
+     pub legs_lowpass: Option<f64>,
++    /// First-order low-pass on the observed gyro, weight of the new sample. `None` is no
++    /// filtering (the prototype's behaviour).
++    pub obs_gyro_alpha: Option<f64>,
++    /// Same, for the observed joint velocities.
++    pub obs_vel_alpha: Option<f64>,
++    /// Action scale for the **walking** network's leg joints while it holds the robot still:
++    /// twist inside the standing threshold and the trunk upright (within 15°) for
++    /// [`WALK_STAND_SETTLE_S`]. Head and neck keep `action_scale`. `None` keeps `action_scale` throughout.
++    /// HD1910 (2026-12-04): scaling the action to 0.7 stops the robot's standing oscillation
++    /// within about a second but slows walking, so it is applied only while standing still.
++    /// Changed gradually ([`WALK_STAND_SCALE_RATE`]) so stopping and starting do not jump.
++    pub walk_standing_scale: Option<f64>,
++    /// The standing network only gets the robot up: it drives from a tilt past
++    /// [`RISE_START_Z`] until the trunk has been upright ([`WALK_STAND_UPRIGHT_Z`]) for
++    /// [`RISE_SETTLE_S`], and the walking network does everything else, standing still included.
++    /// HD1910 (2026-12-05): alpha_stand rolls the robot off its back where velstand stalls at
++    /// about 40°, but oscillates when standing.
++    pub stand_for_rising_only: bool,
++    /// Whether the low-pass filters above also smooth the one-shot skills. HD1910 (2026-12-05):
++    /// the roulade was seen rolling over with them off.
++    pub skill_lowpass: bool,
++}
++
++/// Projected gravity z above which the robot counts as fallen or falling for
++/// `stand_for_rising_only` (about 35° of tilt, robotd's limp-fall trigger).
++const RISE_START_Z: f64 = -0.82;
++
++/// How long the trunk must stay upright before the standing network hands a robot that has got
++/// up back to the walking network.
++const RISE_SETTLE_S: f64 = 1.0;
++
++/// How fast the walking network's scale moves between `action_scale` and
++/// `walk_standing_scale`, scale units per second: 0.3 takes 0.3 s.
++pub const WALK_STAND_SCALE_RATE: f64 = 1.0;
++
++/// Projected gravity z at or below which the trunk counts as upright for
++/// `walk_standing_scale` (about 15° of tilt). Past it the full scale comes back at once, so a
++/// robot that is tipping or getting up is never driven at the standing scale.
++const WALK_STAND_UPRIGHT_Z: f64 = -0.966;
++
++/// How long the robot must have been upright with a still command before the standing scale
++/// starts: a robot that has just got up is still finding its balance (2026-12-04, robot fell
++/// back over after rising when the scale dropped as soon as it was upright).
++const WALK_STAND_SETTLE_S: f64 = 1.0;
++
++/// One tick of `stand_for_rising_only`'s state: `Some(seconds upright)` while getting up.
++fn rise_next(rising: Option<f64>, gravity_z: f64, dt: f64) -> Option<f64> {
++    if gravity_z > RISE_START_Z {
++        return Some(0.0);
++    }
++    let upright_s = rising?;
++    let upright_s = if gravity_z <= WALK_STAND_UPRIGHT_Z { upright_s + dt } else { 0.0 };
++    (upright_s < RISE_SETTLE_S).then_some(upright_s)
++}
++
++/// One tick of the walking network's scale: from `now` (or `start` on the first tick) toward
++/// `goal` by at most [`WALK_STAND_SCALE_RATE`] × `dt`.
++fn walk_scale_step(now: Option<f64>, start: f64, goal: f64, dt: f64) -> f64 {
++    let step = WALK_STAND_SCALE_RATE * dt;
++    let now = now.unwrap_or(start);
++    now + (goal - now).clamp(-step, step)
+ }
+ 
+ impl Default for Tuning {
+@@ -160,6 +221,11 @@ impl Default for Tuning {
+             gain: 200,
+             head_lowpass: Some(0.5),
+             legs_lowpass: Some(0.7),
++            obs_gyro_alpha: None,
++            obs_vel_alpha: None,
++            walk_standing_scale: None,
++            stand_for_rising_only: false,
++            skill_lowpass: true,
+         }
+     }
+ }
+@@ -304,6 +370,18 @@ pub struct Controller {
+     /// Previous filtered targets, kept only for the low-pass. `None` until the first tick,
+     /// so the filter starts from reality rather than dragging up from zero.
+     previous: Option<[f64; NUM_JOINTS]>,
++    /// Observation low-pass state (gyro, joint velocities), only when one of the obs filters is
++    /// on. `None` until the first tick after a reset, so it starts from the current sample.
++    obs_filter: Option<([f64; 3], [f64; NUM_JOINTS])>,
++    /// The walking network's current scale while `walk_standing_scale` is set: moves toward
++    /// the standing or walking value at [`WALK_STAND_SCALE_RATE`]. `None` until first used.
++    walk_scale: Option<f64>,
++    /// Seconds the walking network has been upright with a still command, for
++    /// [`WALK_STAND_SETTLE_S`].
++    walk_still_s: f64,
++    /// `stand_for_rising_only`: `Some(seconds upright so far)` while the standing network is
++    /// getting the robot up, `None` otherwise.
++    rising: Option<f64>,
+     /// Ground-pick phase, 0..`skills.ground_pick_end_phase`. `None` when inactive.
+     ground_pick: Option<f64>,
+     /// **A running skill switches the fall reflex off**, because `busy()` is what gates the
+@@ -343,6 +421,10 @@ impl Controller {
+             skills,
+             last_action: [0.0; ACTION_LEN],
+             previous: None,
++            obs_filter: None,
++            walk_scale: None,
++            walk_still_s: 0.0,
++            rising: None,
+             ground_pick: None,
+             active: None,
+             sit: Sit::Up,
+@@ -359,7 +441,7 @@ impl Controller {
+             Net::Walk => Driving::Walk,
+             Net::Stand => Driving::Stand,
+             Net::SitStand if self.sit == Sit::Sitting => Driving::Seated,
+-            Net::SitStand => Driving::SitStand,
++            Net::SitStand | Net::SitStandRise => Driving::SitStand,
+             Net::GroundPick => Driving::GroundPick,
+             Net::Skill(index) => Driving::Skill(
+                 self.skills
+@@ -388,6 +470,10 @@ impl Controller {
+         self.policy.carry_over(&from.policy);
+         self.last_action = from.last_action;
+         self.previous = from.previous;
++        self.obs_filter = from.obs_filter;
++        self.walk_scale = from.walk_scale;
++        self.walk_still_s = from.walk_still_s;
++        self.rising = from.rising;
+         self.ground_pick = from.ground_pick;
+         self.active = from.active;
+         self.sit = from.sit;
+@@ -405,6 +491,59 @@ impl Controller {
+         self.policy.reset();
+         self.last_action = [0.0; ACTION_LEN];
+         self.previous = None;
++        self.obs_filter = None;
++        self.walk_scale = None;
++        self.walk_still_s = 0.0;
++        self.rising = None;
++    }
++
++    /// The gyro and joint velocities the policy observes: as measured, or through the optional
++    /// `stand_for_rising_only`: whether the standing network drives this tick. Starts on a tilt
++    /// past [`RISE_START_Z`]; ends after [`RISE_SETTLE_S`] upright. Without a standing network
++    /// it never starts.
++    fn rise_step(&mut self, gravity_z: f64, dt: f64) -> bool {
++        if !self.policy.has_standing() {
++            self.rising = None;
++            return false;
++        }
++        self.rising = rise_next(self.rising, gravity_z, dt);
++        self.rising.is_some()
++    }
++
++    /// One tick of the walking network's scale toward `goal`. Starts at the walking scale, so
++    /// a robot handed to the walking network standing ramps down to the standing value.
++    fn walk_scale_toward(&mut self, goal: f64, dt: f64) -> f64 {
++        let next = walk_scale_step(self.walk_scale, self.tuning.action_scale, goal, dt);
++        self.walk_scale = Some(next);
++        next
++    }
++
++    /// first-order low-pass (`Tuning::obs_gyro_alpha` / `obs_vel_alpha`, new-sample weight).
++    fn filter_obs(
++        &mut self,
++        sensors: &duck_control::Sensors,
++    ) -> (duck_control::imu::ImuData, [f64; NUM_JOINTS]) {
++        let (ga, va) = (self.tuning.obs_gyro_alpha, self.tuning.obs_vel_alpha);
++        if ga.is_none() && va.is_none() {
++            self.obs_filter = None;
++            return (sensors.imu, sensors.velocities);
++        }
++        let (mut gyro, mut vel) = self
++            .obs_filter
++            .unwrap_or((sensors.imu.gyro, sensors.velocities));
++        let blend = |old: &mut f64, new: f64, a: Option<f64>| {
++            *old = a.map_or(new, |a| a * new + (1.0 - a) * *old);
++        };
++        for (g, n) in gyro.iter_mut().zip(sensors.imu.gyro) {
++            blend(g, n, ga);
++        }
++        for (v, n) in vel.iter_mut().zip(sensors.velocities) {
++            blend(v, n, va);
++        }
++        self.obs_filter = Some((gyro, vel));
++        let mut imu = sensors.imu;
++        imu.gyro = gyro;
++        (imu, vel)
+     }
+ 
+     /// The policy was stopped on purpose: end whatever move is in flight, and keep the seat.
+@@ -743,15 +882,27 @@ impl Controller {
+                 }
+                 Sit::Rising { .. } => {
+                     c.twist = [0.0; 3];
+-                    (Net::SitStand, c, "rise".into())
++                    (Net::SitStandRise, c, "rise".into())
+                 }
+                 Sit::Up => {
+                     if body_active {
+                         c.twist = [0.0; 3];
+                     }
+-                    let standing = self.policy.will_stand(c.twist_magnitude())
+-                        || (body_active && self.policy.has_standing());
++                    let standing = if self.tuning.stand_for_rising_only {
++                        self.rise_step(sensors.imu.gravity[2], dt)
++                    } else {
++                        self.policy.will_stand(c.twist_magnitude())
++                            || (body_active && self.policy.has_standing())
++                    };
+                     if standing {
++                        if self.tuning.stand_for_rising_only {
++                            // The limp-fall hand-back gives a driving client its twist back the
++                            // moment the robot is posed (main.rs), so a robot that fell while
++                            // walking comes here with the stick still pushed. The standing
++                            // network was trained on a zero twist and does not get up on another
++                            // one (2026-12-05, robot fell walking and stayed down).
++                            c.twist = [0.0; 3];
++                        }
+                         (Net::Stand, c, "stand".into())
+                     } else {
+                         (Net::Walk, c, "walk".into())
+@@ -762,10 +913,11 @@ impl Controller {
+ 
+         self.last_net = Some(net);
+ 
++        let (imu, velocities) = self.filter_obs(sensors);
+         let observation = Observation::build(
+-            &sensors.imu,
++            &imu,
+             &sensors.positions,
+-            &sensors.velocities,
++            &velocities,
+             &DEFAULT_POSITION,
+             &self.last_action,
+             &effective,
+@@ -791,7 +943,7 @@ impl Controller {
+         // would flip with the speed someone typed and jump at the hand-over either way.
+         let seated = self.sit == Sit::Sitting;
+         let standing_tuned = matches!(net, Net::Stand)
+-            || (matches!(net, Net::Skill(_) | Net::SitStand)
++            || (matches!(net, Net::Skill(_) | Net::SitStand | Net::SitStandRise)
+                 && !seated
+                 && self.policy.will_stand(effective.twist_magnitude()));
+         let (scale, gain) = match net {
+@@ -805,7 +957,7 @@ impl Controller {
+                 self.skills.ground_pick_action_scale,
+                 (self.tuning.gain as f64 * self.skills.ground_pick_gain_ratio).round() as u16,
+             ),
+-            Net::SitStand => (
++            Net::SitStand | Net::SitStandRise => (
+                 // The prototype's `start_sit_toggle` pins the scale at 1.0 for the whole
+                 // sit/rise cycle.
+                 1.0,
+@@ -819,17 +971,47 @@ impl Controller {
+                 self.tuning.standing_action_scale,
+                 (self.tuning.gain as f64 * self.tuning.standing_gain_ratio).round() as u16,
+             ),
++            Net::Walk if self.tuning.walk_standing_scale.is_some() => {
++                let upright = sensors.imu.gravity[2] <= WALK_STAND_UPRIGHT_Z;
++                let still = upright
++                    && effective.twist_magnitude() <= duck_control::policy::DEFAULT_STANDING_THRESHOLD;
++                self.walk_still_s = if still { self.walk_still_s + dt } else { 0.0 };
++                if !upright {
++                    // Tipping, fallen or getting up: full scale now, not over 0.3 s.
++                    self.walk_scale = Some(self.tuning.action_scale);
++                }
++                let goal = if self.walk_still_s >= WALK_STAND_SETTLE_S {
++                    self.tuning.walk_standing_scale.unwrap_or(self.tuning.action_scale)
++                } else {
++                    self.tuning.action_scale
++                };
++                (self.walk_scale_toward(goal, dt), self.tuning.gain)
++            }
+             _ => (self.tuning.action_scale, self.tuning.gain),
+         };
++        if !matches!(net, Net::Walk) {
++            self.walk_scale = None;
++            self.walk_still_s = 0.0;
++        }
++        // `walk_standing_scale` is for the legs: the head and neck keep the walking scale, so
++        // shrinking the standing action never moves the head (and the centre of mass) back.
++        let head_scale = if matches!(net, Net::Walk) && self.tuning.walk_standing_scale.is_some() {
++            self.tuning.action_scale * scale_mult
++        } else {
++            scale * scale_mult
++        };
+         let scale = scale * scale_mult;
+ 
+         let offsets = Observation::scatter_action(&action);
+         let mut targets = [0.0; NUM_JOINTS];
+         for joint in 0..NUM_JOINTS {
+-            targets[joint] = DEFAULT_POSITION[joint] + scale * offsets[joint];
++            let s = if HEAD_JOINTS.contains(&joint) { head_scale } else { scale };
++            targets[joint] = DEFAULT_POSITION[joint] + s * offsets[joint];
+         }
+ 
+-        if let Some(previous) = self.previous {
++        // `skill_lowpass = false`: a one-shot runs on its raw targets.
++        let smoothed = self.tuning.skill_lowpass || !matches!(net, Net::Skill(_));
++        if let Some(previous) = self.previous.filter(|_| smoothed) {
+             if let Some(alpha) = self.tuning.head_lowpass {
+                 for joint in HEAD_JOINTS {
+                     targets[joint] = alpha * targets[joint] + (1.0 - alpha) * previous[joint];
+@@ -996,6 +1178,57 @@ mod tests {
+         );
+     }
+ 
++    /// `walk_standing_scale` is reached gradually and left gradually: 1.0 → 0.7 takes 0.3 s at
++    /// 50 Hz (15 ticks), and never overshoots.
++    #[test]
++    fn the_walking_scale_ramps_to_the_standing_value_and_back() {
++        let mut now = None;
++        let mut ticks = 0;
++        while now != Some(0.7) {
++            now = Some(walk_scale_step(now, 1.0, 0.7, 0.02));
++            assert!(now.unwrap() >= 0.7 - 1e-12);
++            ticks += 1;
++            assert!(ticks < 100);
++        }
++        assert!((14..=16).contains(&ticks), "{ticks}");
++        let back = walk_scale_step(now, 1.0, 1.0, 0.02);
++        assert!((back - 0.72).abs() < 1e-12);
++        assert_eq!(Tuning::default().walk_standing_scale, None);
++    }
++
++    /// `stand_for_rising_only`: the standing network takes over on a fall and hands back after
++    /// a full second upright; a wobble short of a fall never starts it.
++    #[test]
++    fn rising_runs_from_a_fall_until_a_second_upright() {
++        let tick = |r, gz| rise_next(r, gz, 0.02);
++        // Upright and never fallen: the walking network stands.
++        assert_eq!(tick(None, -1.0), None);
++        // A wobble between 15° and 35° does not start it.
++        assert_eq!(tick(None, -0.9), None);
++        // Fallen (on its back, gravity z near 0): the standing network drives.
++        let mut r = tick(None, 0.05);
++        assert_eq!(r, Some(0.0));
++        // Getting up through 20°: still rising, the upright clock not running.
++        r = tick(r, -0.94);
++        assert_eq!(r, Some(0.0));
++        // Upright for just under a second: still rising.
++        for _ in 0..49 {
++            r = tick(r, -0.99);
++            assert!(r.is_some());
++        }
++        // A tilt back past 15° restarts the clock rather than ending it.
++        r = tick(r, -0.95);
++        assert_eq!(r, Some(0.0));
++        let mut ticks = 0;
++        while r.is_some() {
++            r = tick(r, -0.99);
++            ticks += 1;
++            assert!(ticks < 100);
++        }
++        assert_eq!(ticks, 50, "one second at 50 Hz");
++        assert!(!Tuning::default().stand_for_rising_only);
++    }
++
+     /// Standing must drop the gain. Running the standing policy at walking stiffness is a
+     /// visibly different robot, and the ratio is the prototype's.
+     #[test]
+@@ -1055,6 +1288,92 @@ mod tests {
+         )
+     }
+ 
++    /// **`stand_for_rising_only` hands the standing network a fallen robot and takes it back a
++    /// second after it is upright**; a robot standing upright from the start never meets it.
++    #[test]
++    #[ignore = "requires ONNX Runtime >= 1.23"]
++    fn the_standing_network_only_gets_the_robot_up() {
++        let net = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
++            .join("../duck-control/tests/fixtures/feedforward.onnx");
++        let policy = Policy::load(
++            &duck_control::policy::PolicyPaths {
++                walk: net.clone(),
++                stand: Some(net),
++                ..Default::default()
++            },
++            0.05,
++        )
++        .unwrap();
++        let mut c = Controller::new(
++            policy,
++            Tuning {
++                stand_for_rising_only: true,
++                ..Tuning::default()
++            },
++            SkillTuning::default(),
++        );
++        let mut sensors = duck_control::Sensors::default();
++        // Somebody is still pushing the stick forward through the whole fall.
++        let walking = Command {
++            twist: [0.3, 0.0, 0.0],
++            ..Command::default()
++        };
++        let mut step = |c: &mut Controller, gravity: [f64; 3]| {
++            sensors.imu.gravity = gravity;
++            c.step(&sensors, &walking, false, 0.02, 1.0).unwrap();
++            let seen = c.inference.as_ref().unwrap().obs[48..51].to_vec();
++            (c.driving(), seen)
++        };
++        let up = [0.0, 0.0, -1.0];
++        let on_back = [-1.0, 0.0, 0.0];
++        let is = |(d, seen): (Option<Driving>, Vec<f32>), want: Driving| {
++            assert_eq!(std::mem::discriminant(&d.unwrap()), std::mem::discriminant(&want));
++            seen
++        };
++        // Upright: the walking network, and it sees the stick.
++        assert_eq!(is(step(&mut c, up), Driving::Walk), [0.3, 0.0, 0.0]);
++        // On its back: the standing network, which sees a zero twist whatever the stick says.
++        assert_eq!(is(step(&mut c, on_back), Driving::Stand), [0.0; 3]);
++        // Up again: the standing network for one more second, then the walking network.
++        for _ in 0..49 {
++            assert_eq!(is(step(&mut c, up), Driving::Stand), [0.0; 3]);
++        }
++        assert_eq!(is(step(&mut c, up), Driving::Walk), [0.3, 0.0, 0.0]);
++    }
++
++    /// **`sitstand_rise` rises out of the seat; the sitstand network still sits down and holds
++    /// it.** Without one the sitstand network rises, as before.
++    #[test]
++    #[ignore = "requires ONNX Runtime >= 1.23"]
++    fn a_rise_network_stands_up_out_of_the_seat() {
++        let net = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
++            .join("../duck-control/tests/fixtures/feedforward.onnx");
++        for with_rise in [true, false] {
++            let policy = Policy::load(
++                &duck_control::policy::PolicyPaths {
++                    walk: net.clone(),
++                    sitstand: Some(net.clone()),
++                    sitstand_rise: with_rise.then(|| net.clone()),
++                    ..Default::default()
++                },
++                0.05,
++            )
++            .unwrap();
++            let mut c = Controller::new(policy, Tuning::default(), SkillTuning::default());
++            assert_eq!(c.sit_toggle(), Ok("sit"));
++            tick(&mut c, 0.1);
++            assert_eq!(c.last_net, Some(Net::SitStand), "sitting down");
++            tick(&mut c, 3.0);
++            assert_eq!(c.last_net, Some(Net::SitStand), "holding the seat");
++            assert_eq!(c.sit_toggle(), Ok("stand"));
++            tick(&mut c, 0.1);
++            assert_eq!(c.last_net, Some(Net::SitStandRise), "rising (the policy falls back itself)");
++            assert_eq!(c.driving(), Some(Driving::SitStand));
++            tick(&mut c, 1.1);
++            assert_eq!(c.last_net, Some(Net::Walk), "standing again");
++        }
++    }
++
+     fn tick(controller: &mut Controller, seconds: f64) {
+         let sensors = duck_control::Sensors::default();
+         for _ in 0..(seconds / 0.02).round() as usize {
+diff --git a/robotd/src/feetech_bus.rs b/robotd/src/feetech_bus.rs
+index bbebe9a18595f249fefde69ee993a7edaadf2719..06418ebe09e4b6fe1ccb026fa0cbabbab13cfee8 100644
+--- a/robotd/src/feetech_bus.rs
++++ b/robotd/src/feetech_bus.rs
+@@ -244,11 +244,14 @@ fn config(params: &Params, calibration: &Calibration) -> FeetechConfig {
+         speed_unit: bus.feetech_speed_unit,
+         torque_limit: bus.feetech_torque_limit,
+         goal_clears_torque_speed: bus.feetech_goal_clears_torque_speed,
++        imu_separate_read: bus.feetech_imu_separate_read,
+         imu_mount: calibration.imu_mount,
+         kp: bus.feetech_kp,
+         kd: bus.feetech_kd,
+         kp_limp: bus.feetech_kp_limp,
+         limp_gain: params.safety.gain_limp,
++        kp_boost: bus.feetech_kp_boost,
++        boost_above: params.policy.gain,
+     }
+ }
+ 
+@@ -311,7 +314,8 @@ mod tests {
+                     requested,
+                     safety.gain_limp,
+                     bus.feetech_kp,
+-                    bus.feetech_kp_limp
++                    bus.feetech_kp_limp,
++                    None,
+                 ),
+                 want,
+                 "{what}: asks for {requested}"
+@@ -326,6 +330,7 @@ mod tests {
+                 safety.gain_limp,
+                 bus.feetech_kp,
+                 bus.feetech_kp_limp,
++                None,
+             )
+         };
+         assert_eq!(at(0.25), limp);
+diff --git a/robotd/src/main.rs b/robotd/src/main.rs
+index 3f8206e4fb28d464616f267782fd544846306cc4..1e36570e13fbcafacba6519d5d3bc9a6470e23ab 100644
+--- a/robotd/src/main.rs
++++ b/robotd/src/main.rs
+@@ -2324,6 +2324,11 @@ fn try_controller(
+             gain: policy_cfg.gain,
+             head_lowpass: policy_cfg.head_lowpass,
+             legs_lowpass: policy_cfg.legs_lowpass,
++            obs_gyro_alpha: policy_cfg.obs_gyro_alpha,
++            obs_vel_alpha: policy_cfg.obs_vel_alpha,
++            walk_standing_scale: policy_cfg.walk_standing_scale,
++            stand_for_rising_only: policy_cfg.stand_for_rising_only,
++            skill_lowpass: policy_cfg.skill_lowpass,
+         };
+         let skills = SkillTuning {
+             ground_pick_period: policy_cfg.ground_pick_period,
+@@ -2338,6 +2343,7 @@ fn try_controller(
+             walk: policy_cfg.walk.clone(),
+             stand: policy_cfg.stand.clone(),
+             sitstand: policy_cfg.sitstand.clone(),
++            sitstand_rise: policy_cfg.sitstand_rise.clone(),
+             ground_pick: policy_cfg.ground_pick.clone(),
+             // Only the skills whose file resolves — a slot switched off with `"none"` is
+             // already filtered out by `resolved_skills`.
+@@ -2360,6 +2366,7 @@ fn try_controller(
+                     walk = %policy_cfg.walk.display(),
+                     stand = ?policy_cfg.stand.as_ref().map(|p| p.display().to_string()),
+                     sitstand = ?policy_cfg.sitstand.as_ref().map(|p| p.display().to_string()),
++                    sitstand_rise = ?policy_cfg.sitstand_rise.as_ref().map(|p| p.display().to_string()),
+                     ground_pick = ?policy_cfg.ground_pick.as_ref().map(|p| p.display().to_string()),
+                     kicks = policy_cfg.kick_left.is_some() || policy_cfg.kick_right.is_some(),
+                     roulade = ?policy_cfg.roulade.as_ref().map(|p| p.display().to_string()),
+@@ -6682,10 +6689,12 @@ fn measure_header(params: &Params, policy: &params::ResolvedPolicy) -> serde_jso
+             "feetech_kp": params.bus.feetech_kp,
+             "feetech_kd": params.bus.feetech_kd,
+             "feetech_kp_limp": params.bus.feetech_kp_limp,
++            "feetech_kp_boost": params.bus.feetech_kp_boost,
+             "feetech_speed_unit": params.bus.feetech_speed_unit,
+             "feetech_read_order": params.bus.feetech_read_order,
+             "feetech_torque_limit": params.bus.feetech_torque_limit,
+             "feetech_goal_clears_torque_speed": params.bus.feetech_goal_clears_torque_speed,
++            "feetech_imu_separate_read": params.bus.feetech_imu_separate_read,
+         },
+         // Each servo's registers as this process found them when it opened the bus, before it
+         // wrote anything: the EEPROM's maximum torque, the SRAM torque limit, goal torque and
+@@ -6701,6 +6710,11 @@ fn measure_header(params: &Params, policy: &params::ResolvedPolicy) -> serde_jso
+             // the file says, so the header reads like the settings it reports.
+             "head_lowpass": policy.head_lowpass.unwrap_or(1.0),
+             "legs_lowpass": policy.legs_lowpass.unwrap_or(1.0),
++            "obs_gyro_alpha": policy.obs_gyro_alpha.unwrap_or(1.0),
++            "obs_vel_alpha": policy.obs_vel_alpha.unwrap_or(1.0),
++            "walk_standing_scale": policy.walk_standing_scale,
++            "stand_for_rising_only": policy.stand_for_rising_only,
++            "skill_lowpass": policy.skill_lowpass,
+             "ground_pick_action_scale": policy.ground_pick_action_scale,
+             "ground_pick_gain_ratio": policy.ground_pick_gain_ratio,
+             "ground_pick_period": policy.ground_pick_period,
+@@ -6712,6 +6726,7 @@ fn measure_header(params: &Params, policy: &params::ResolvedPolicy) -> serde_jso
+             "walk": policy.walk.display().to_string(),
+             "stand": file(&policy.stand),
+             "sitstand": file(&policy.sitstand),
++            "sitstand_rise": file(&policy.sitstand_rise),
+             "ground_pick": file(&policy.ground_pick),
+             "skills": policy.skills.iter().map(|s| serde_json::json!({
+                 "name": s.name,

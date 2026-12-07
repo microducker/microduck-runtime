@@ -1,0 +1,193 @@
+diff --git a/robotd/src/control.rs b/robotd/src/control.rs
+index a8174f1d81a09ad66f71b7558dcbb6b9fe5d055d..05073b57da25f4872605b5af1a8e46743add9bd1 100644
+--- a/robotd/src/control.rs
++++ b/robotd/src/control.rs
+@@ -325,9 +325,17 @@ pub struct Controller {
+     auto_rise: bool,
+     /// The network the last [`Self::step`] ran. `None` before the first.
+     last_net: Option<Net>,
++    /// What the last forward pass was fed and answered, for [`crate::measure`].
++    inference: Option<crate::measure::Inference>,
+ }
+ 
+ impl Controller {
++    /// The forward pass that ended at or after `since_ns`, if there was one — which is how the
++    /// loop tells a tick the network ran on from one that held a pose.
++    pub fn inference_since(&self, since_ns: u64) -> Option<&crate::measure::Inference> {
++        self.inference.as_ref().filter(|i| i.done_ns >= since_ns)
++    }
++
+     pub fn new(policy: Policy, tuning: Tuning, skills: SkillTuning) -> Self {
+         Self {
+             policy,
+@@ -341,6 +349,7 @@ impl Controller {
+             sit_settle: 0.0,
+             auto_rise: false,
+             last_net: None,
++            inference: None,
+         }
+     }
+ 
+@@ -764,6 +773,13 @@ impl Controller {
+ 
+         let action = self.policy.infer(&observation, net)?;
+         self.last_action = action;
++        let mut obs = [0.0; duck_control::obs::OBS_LEN];
++        obs.copy_from_slice(observation.as_slice());
++        self.inference = Some(crate::measure::Inference {
++            obs,
++            action,
++            done_ns: duck_ipc_proto::clock::monotonic_ns(),
++        });
+ 
+         // Scale and gain follow the active state, recomputed every tick. "Standing tuning"
+         // applies whenever the *effective* command is inside the standing threshold and the
+diff --git a/robotd/src/main.rs b/robotd/src/main.rs
+index 0d1e23cbd71e462f8c7f621c06e7211edecee799..3f8206e4fb28d464616f267782fd544846306cc4 100644
+--- a/robotd/src/main.rs
++++ b/robotd/src/main.rs
+@@ -27,6 +27,7 @@ mod idle_head;
+ mod intents;
+ mod laser;
+ mod leds;
++mod measure;
+ mod params;
+ mod pickup;
+ mod posture;
+@@ -2472,6 +2473,8 @@ async fn control_loop<T: RobotIo>(
+     // `mut` because a mode switch replaces it: the resolved policy *is* the mode, once the
+     // per-mode defaults have been applied.
+     let mut policy_cfg = policy_params.resolved();
++    let recorder = measure::Recorder::from_env();
++    recorder.set_header(measure_header(&params, &policy_cfg));
+     // Republished, because `RobotState::new` built both from the file and the check above may
+     // have dropped an override since. A client that asks before the first tick gets what this
+     // loop is actually going to load, not what the file asked for.
+@@ -2859,6 +2862,8 @@ async fn control_loop<T: RobotIo>(
+             }
+         };
+ 
++        let read_done_ns = proto::clock::monotonic_ns();
++
+         // Coast over a dropped read on the last good sample — see [`COAST_TICKS`]. The
+         // distinction between "fresh" and "what the policy steps from" matters twice below:
+         // safety only observes fresh samples, so a repeat cannot feed the fall debounce, and
+@@ -4097,6 +4102,7 @@ async fn control_loop<T: RobotIo>(
+                         state.vetbook.policy(&text);
+                     }
+                     policy_cfg = cfg;
++                    recorder.set_header(measure_header(&params, &policy_cfg));
+                     tracing::warn!(
+                         change = describe_change(&change),
+                         loaded = controller.is_some(),
+@@ -4590,9 +4596,38 @@ async fn control_loop<T: RobotIo>(
+         }
+ 
+         last_targets = targets;
+-        match safety.apply(targets, hold, gain) {
+-            Ok(applied) => limits.extend(applied.limits),
+-            Err(e) => tracing::warn!(error = %e, "bus write failed"),
++        let write_ok = match safety.apply(targets, hold, gain) {
++            Ok(applied) => {
++                limits.extend(applied.limits);
++                true
++            }
++            Err(e) => {
++                tracing::warn!(error = %e, "bus write failed");
++                false
++            }
++        };
++        if recorder.recording() {
++            let write_done_ns = proto::clock::monotonic_ns();
++            recorder.tick(&measure::Tick {
++                t: state.started.elapsed().as_secs_f64(),
++                tick_ns: read_at,
++                read_done_ns,
++                write_done_ns,
++                fresh: fresh.is_some(),
++                sensors: sensors.as_ref(),
++                // On the FeeTech bus this is the last read's own bytes, not a transaction.
++                slow: safety.slow_sensors().ok(),
++                inference: controller.as_ref().and_then(|c| c.inference_since(read_at)),
++                targets: &targets,
++                write_ok,
++                policy: &policy_label,
++                gain: safety.gain(),
++                fallen: safety.fallen(),
++                twist_requested: snapshot.command.twist,
++                twist_applied: command.twist,
++                hz: f64::from_bits(state.achieved_hz.load(Ordering::Relaxed)),
++                missed: state.missed.load(Ordering::Relaxed),
++            });
+         }
+ 
+         state.laser_on.store(laser.active(), Ordering::Relaxed);
+@@ -6631,6 +6666,68 @@ async fn shutdown() {
+ /// What `robot.state` carries for a mapper, and what `robot.model` answers: sensor poses from
+ /// the head FK, and the static geometry they are stated in. One place, the `kinematics` crate,
+ /// so a laptop or a server that pairs a picture with a pose asks rather than transcribes.
++/// What a recording's first line says about the loop that made it: every setting that changes
++/// what the servos are told for a given network output, as resolved — the file's value, the
++/// mode's default or the set's manifest, whichever won. Spelled out field by field rather than
++/// serialised wholesale so that a setting added upstream does not silently go missing from it.
++fn measure_header(params: &Params, policy: &params::ResolvedPolicy) -> serde_json::Value {
++    let file = |path: &Option<PathBuf>| path.as_ref().map(|p| p.display().to_string());
++    serde_json::json!({
++        "robotd": env!("CARGO_PKG_VERSION"),
++        "control_hz": params.control.hz,
++        "joint_names": duck_control::JOINT_NAMES,
++        "home": DEFAULT_POSITION,
++        "bus": {
++            "servo": params.bus.servo,
++            "feetech_kp": params.bus.feetech_kp,
++            "feetech_kd": params.bus.feetech_kd,
++            "feetech_kp_limp": params.bus.feetech_kp_limp,
++            "feetech_speed_unit": params.bus.feetech_speed_unit,
++            "feetech_read_order": params.bus.feetech_read_order,
++            "feetech_torque_limit": params.bus.feetech_torque_limit,
++            "feetech_goal_clears_torque_speed": params.bus.feetech_goal_clears_torque_speed,
++        },
++        // Each servo's registers as this process found them when it opened the bus, before it
++        // wrote anything: the EEPROM's maximum torque, the SRAM torque limit, goal torque and
++        // goal speed, the gains. What the servos were running with before the settings above.
++        "servo_registers_at_open": feetech_bus::registers_found(),
++        "policy": {
++            "enabled": policy.enabled,
++            "action_scale": policy.action_scale,
++            "standing_action_scale": policy.standing_action_scale,
++            "standing_gain_ratio": policy.standing_gain_ratio,
++            "gain": policy.gain,
++            // Resolved, a filter that passes everything through is `None`; written as the 1.0
++            // the file says, so the header reads like the settings it reports.
++            "head_lowpass": policy.head_lowpass.unwrap_or(1.0),
++            "legs_lowpass": policy.legs_lowpass.unwrap_or(1.0),
++            "ground_pick_action_scale": policy.ground_pick_action_scale,
++            "ground_pick_gain_ratio": policy.ground_pick_gain_ratio,
++            "ground_pick_period": policy.ground_pick_period,
++            "ground_pick_end_phase": policy.ground_pick_end_phase,
++            "sitstand_rise_s": policy.sitstand_rise_s,
++            "sitstand_ramp_s": policy.sitstand_ramp_s,
++            "voltage_adapt": policy.voltage_adapt,
++            "nominal_voltage": policy.nominal_voltage,
++            "walk": policy.walk.display().to_string(),
++            "stand": file(&policy.stand),
++            "sitstand": file(&policy.sitstand),
++            "ground_pick": file(&policy.ground_pick),
++            "skills": policy.skills.iter().map(|s| serde_json::json!({
++                "name": s.name,
++                "file": s.resolved_path().map(|p| p.display().to_string()),
++                "duration": s.duration,
++                "chain": s.chain,
++                // null: the skill has none of its own, and runs at `standing_action_scale`
++                // and `standing_gain_ratio` when standing-tuned, else `action_scale` and 1 — `control.rs` `skill_tuning`.
++                "action_scale": s.params.action_scale,
++                "gain_ratio": s.params.gain_ratio,
++            })).collect::<Vec<_>>(),
++        },
++        "safety": { "gain_limp": params.safety.gain_limp },
++    })
++}
++
+ mod mapping {
+     use std::sync::LazyLock;
+ 

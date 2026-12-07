@@ -1,0 +1,23 @@
+# microduck-runtime: installed by install-on-robot.sh from the package's ble/.
+[Unit]
+Description=CodexPad-S10 as a standard gamepad for padd (microduck-runtime)
+Documentation=file:///opt/robot/ble/s10-pad.py
+After=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+Type=exec
+# root: /dev/uinput and BlueZ's D-Bus API both need it. It reads one BLE characteristic and
+# writes input events; padd, unprivileged, does the driving.
+ExecStartPre=-/sbin/modprobe uinput
+ExecStart=/usr/bin/python3 -I /opt/robot/ble/s10-pad.py
+Restart=always
+RestartSec=3s
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

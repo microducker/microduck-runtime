@@ -1,0 +1,95 @@
+# robotd — 飞特版 MicroDuck 的参数。
+#
+# 安装到 /etc/robot/robotd.toml。install-on-robot.sh 只在这个文件不存在时放进去，之后永不覆盖；
+# 已有旧文件时它把这一份放成 robotd.toml.pkg-new 并提示合并。
+# 这里只写和官方默认不同的值：要么由这台机器的硬件决定，要么由我们的 HD1910 策略的训练方式决定。
+# 各项含义见官方模板 deploy/robotd.toml；理由见本仓库 docs/板端部署.md 和 docs/策略与上机配置.md。
+#
+# 不要把 [bus] 的键挪到 /var/lib/robot/robotd.toml（用户层）：官方 robotd 只在"基础层"
+# 遇到不认识的键（servo、feetech_*）时拒绝启动，在用户层遇到时会忽略整个用户层照常启动，
+# 那样一台误装的官方 robotd 会按默认的 Dynamixel 协议去开 /dev/ttyS2。
+
+[board]
+# 故意不写。我们的头板不是官方三种板子之一；不写时按 zero3 处理，对 robotd 来说意味着
+# 不去 I2C 上探测头部 IMU（本板没有）。理由见 docs/板端部署.md 第 5 节。
+# version = "zero3"
+
+[bus]
+# 必须改：舵机总线的串口设备，各家板子不同（如 /dev/ttyS9、/dev/ttyS2）。
+# 用网页工作台的"舵机串口"扫描找出接着舵机的那个口，或安装时  install-on-robot.sh --port <设备>。
+# 不能是内核控制台（/proc/cmdline 里 console= 指的口），安装脚本会检查。
+port = "/dev/SET-SERVO-UART-HERE"
+
+servo = "feetech"
+feetech_calibration = "/etc/robot/feetech-calibration.toml"
+# feetech_kp / feetech_kd / feetech_kp_limp / feetech_imu_id 用内置默认（5 / 0 / 1 / 200）。
+# 翻滚（策略集里 gain_ratio 1.2）期间舵机 P 用 6：P=5 翻不过去，P=6 能翻（2026-12-05 实机）。
+feetech_kp_boost = 6
+# P=5、D=0 就是训练的舵机模型（hd1910_kp_fw = 5.0，BAM 模型无 D），不要改。
+# 这两个值只在上力时写进舵机的 SRAM（寄存器 50、51），15 个舵机都回读一致后才上力；EEPROM 从不改写，
+# 舵机断电重启后还是出厂增益。没有上力（启动后、relax 后、上力失败后）时不向舵机发目标位置。
+#
+# 舵机"当前速度"读数的单位：每个单位多少编码步/秒。飞特官方 SDK 对 HLS 系列给的是 0.732 rpm，即 50。
+# 它决定策略看到的关节速度，走测前要实测：卸力状态下用手转一个关节，对比速度读数和位置变化率。
+# feetech_speed_unit = 50.0
+#
+# 两个不管增益多大都会限制舵机出力的寄存器。默认都不动，保持舵机上电时的值；robotd 启动时会把读到的值
+# 报在日志里（"servos powered up with a torque limit below 1000 or a non-zero goal torque"），
+# 也写进每个测量记录的 header（servo_registers_at_open）。先用 feetech-regs 看一遍再决定开不开：
+#   feetech_torque_limit = 1000            上力时把 SRAM 48（力矩上限，千分比）写成这个值并回读，
+#                                          15 个舵机都一致才上力。只写 SRAM，不碰 EEPROM 16。
+#   feetech_goal_clears_torque_speed = true   每拍的目标按 42–47 六个字节发，44–47（目标力矩、目标速度）置 0；
+#                                          不开时只发 42–43，44–47 保持上电时的值。
+# feetech_torque_limit = 1000
+# feetech_goal_clears_torque_speed = true
+#
+# 控制环每个周期同步读的设备顺序（总线 ID），也就是各设备应答的顺序。不写：先 IMU 节点，再按关节顺序读舵机。
+# 写了就必须把 IMU 节点和标定文件里的 15 个舵机各列一次，不多不少，否则 robotd 不打开总线并在日志里说明是哪个 ID。
+# 只改线上的顺序，哪个读数属于哪个关节按 ID 对应，不受影响。改完要重启 robotd。
+# 先用 feetech-bench --ids <同样的列表> 试这个顺序的丢包率，再写到这里（docs/总线时序测试.md）。
+# feetech_read_order = [200, 20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14]
+
+[policy]
+# 默认不开：首次上电的 (a) 总线检查、(b) 悬空 robot init 都不需要策略。
+# 落地站立/走路前用  sudo robotctl configure  把 policy.enabled 切成 true（写进用户层），
+# 做法和理由见 docs/策略与上机配置.md 第 3 节。策略集装在 /opt/robot/policies/current。
+enabled = false
+
+# 以下五项是"按训练的方式喂策略"，和官方 XL330 默认不同，缺一项都会让机器人的动作和训练不一致。
+# 训练：目标 = 站姿 + 1.0 × 策略输出，没有滤波，没有按电压缩放（docs/策略与上机配置.md 第 1 节）。
+action_scale = 1.0           # 官方默认 0.9（XL330 原型的经验值）
+standing_action_scale = 1.0  # 官方默认也是 1.0，写明以免被改
+head_lowpass = 0.5           # 2026-12-05 实机验证的设置（W7）；训练时为 1.0
+legs_lowpass = 0.7           # 同上
+voltage_adapt = true         # 同上：按 7.4 V / 实测电压缩放动作
+nominal_voltage = 7.4
+# 2026-12-05 实机验证（docs 见训练仓库 站立模型负责起身测试.md）：
+walk_standing_scale = 0.7    # 行走模型原地站着时腿部动作 ×0.7，压住站立抖动
+stand_for_rising_only = true # 倒地后由 alpha_stand 起身，站稳 1 秒交回行走模型
+skill_lowpass = false        # 翻滚、踢球不走平滑
+
+# 飞特后端把任何高于 safety.gain_limp 的增益都写成同一个 P=5，所以 0.8 和 1.0 落到舵机上一样；
+# 写 1.0 是为了省掉站/走切换时那 15 次多余的单舵机 P 写入（占总线时间）。
+standing_gain_ratio = 1.0
+
+# 捡东西的缩放和增益比例，官方默认也是 1.0；写明是为了让"和训练一致"的每一项都在这个文件里看得见。
+ground_pick_action_scale = 1.0
+ground_pick_gain_ratio = 1.0
+# 踢球和翻滚的缩放在策略集清单里（每个技能 action_scale = 1.0）；它们没有单独的增益比例，
+# 用的是上面的 standing_gain_ratio（零指令时）或 1.0。
+# 实际生效的值不要靠读这个文件判断：/var/lib/robot/robotd.toml 里的现场修改会盖过这里。
+# 每个测量记录的第一行（header）写的是 robotd 解析后真正在用的值，开测前先看它。
+
+[idle]
+# 首次上机先关掉"站着发呆时自己东张西望"：它往策略观测的头部指令里送值、还动嘴。
+# 训练里头部指令是合法输入，所以不是契约问题；关掉只是让第一次测试的每个动作都能归因到策略本身。
+enabled = false
+
+[pickup]
+# 官方"被抱起"检测器是用 XL330 机器人的数据训练的 ONNX 模型，本机没有也不适用。
+enabled = false
+
+[audio]
+# 官方默认声卡是 TLV320AIC3104（plughw:aic3104），本板用 SOM 自带的 RK809 编解码器，
+# 声卡名要等系统镜像确认。首次上电先关掉，确认声卡后再开。
+enabled = false

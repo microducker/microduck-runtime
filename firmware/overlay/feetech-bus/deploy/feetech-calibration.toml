@@ -1,0 +1,118 @@
+# FeeTech HD-1910 calibration — one file per robot, read by robotd when `bus.servo = "feetech"`.
+#
+# Installed to /etc/robot/feetech-calibration.toml (`bus.feetech_calibration` in robotd.toml).
+# This is an EXAMPLE of the format, not a calibration: the measurements are commented out, and
+# robotd refuses to open the bus until every one of them is there. There are no default zeros —
+# a guessed zero is a joint commanded somewhere nobody measured.
+#
+# Positions are the servo's own counts. `zero` is the present position with the joint at 0 rad
+# (the model's zero, not the home pose); `direction` is 1 when the servo's counts grow as the
+# joint angle does and -1 when it is mounted the other way round. Nothing is written to the
+# servos' offset registers: re-measuring one `zero` is the whole of a servo swap.
+#
+# Each joint has a travel no target is sent outside of. Unwritten, it is the range of that joint
+# in the model the policies were trained on (degrees):
+#   hip_yaw  left -25..30, right -30..25      hip_roll -22..22      hip_pitch, knee, ankle -90..90
+#   neck_pitch -90..60    head_pitch -90..90    head_yaw -170..170    head_roll -25..25    mouth -5..30
+# If this robot reaches a hard stop sooner, narrow that joint with `min_deg` and/or `max_deg`
+# under its entry, in degrees of joint angle (not servo counts):
+#   max_deg = 70.0
+# A target past the limit is sent as the limit, and the journal names the joint.
+#
+# IDs here are the Dynamixel robot's (`JOINT_IDS`). Use them if you can: robot.health names a
+# silent servo's joint by these numbers, so a bus numbered the same way is one where the number
+# in the report is also the number on the servo.
+
+# The IMU node's sensor-to-trunk rotation, scalar first [w, x, y, z]. Measure it: with the robot
+# standing level, the decoded gravity must come out as (0, 0, -1).
+# imu_mount = [1.0, 0.0, 0.0, 0.0]
+
+[[joint]]
+name = "left_hip_yaw"
+id = 20
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "left_hip_roll"
+id = 21
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "left_hip_pitch"
+id = 22
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "left_knee"
+id = 23
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "left_ankle"
+id = 24
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "neck_pitch"
+id = 30
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "head_pitch"
+id = 31
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "head_yaw"
+id = 32
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "head_roll"
+id = 33
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "mouth"
+id = 34
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "right_hip_yaw"
+id = 10
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "right_hip_roll"
+id = 11
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "right_hip_pitch"
+id = 12
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "right_knee"
+id = 13
+# zero = 2048
+direction = 1
+
+[[joint]]
+name = "right_ankle"
+id = 14
+# zero = 2048
+direction = 1

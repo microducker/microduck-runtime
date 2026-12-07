@@ -1,0 +1,629 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MicroDuck 工作台</title>
+<link rel="stylesheet" href="vendor/xterm.css">
+<style>
+  :root {
+    --bg: #f5f5f2; --panel: #ffffff; --ink: #1c1c1a; --muted: #6b6b65; --line: #deded8;
+    --accent: #2f5bd3; --accent-ink: #ffffff; --ok: #1f7a3d; --warn: #9a6200; --bad: #b3261e;
+    --term-bg: #15161a; --term-ink: #d9dce3; --term-dim: #8a8f9c; --term-cmd: #8fb3ff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141413; --panel: #1d1d1b; --ink: #ecece7; --muted: #a3a39c; --line: #33332f;
+      --accent: #7d9bff; --accent-ink: #0d1020; --ok: #63c483; --warn: #e0b04f; --bad: #ff8a80;
+      --term-bg: #0d0e11;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.55 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+           padding: 14px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 17px; margin: 0; margin-right: auto; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
+  .chip.ok .dot { background: var(--ok); } .chip.ok { color: var(--ink); }
+  .chip.bad .dot { background: var(--bad); }
+  main { display: grid; grid-template-columns: minmax(0, 380px) minmax(0, 1fr); gap: 14px;
+         max-width: 1280px; margin: 0 auto; padding: 14px 16px 32px; }
+  @media (max-width: 860px) { main { grid-template-columns: minmax(0, 1fr); } }
+  .col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; min-width: 0; }
+  h2 { font-size: 14px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+  h2 .spacer { margin-left: auto; }
+  button { font: inherit; padding: 6px 14px; border-radius: 7px; border: 1px solid var(--accent);
+           background: var(--accent); color: var(--accent-ink); cursor: pointer; white-space: nowrap; }
+  button.ghost { background: transparent; color: var(--accent); }
+  button.small { padding: 3px 10px; font-size: 12.5px; }
+  button:disabled { opacity: .4; cursor: default; }
+  select, input[type=text] { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+                             background: var(--bg); color: var(--ink); min-width: 0; }
+  select { width: 100%; }
+  .meta { color: var(--muted); font-size: 12.5px; word-break: break-all; white-space: pre-line; margin: 6px 0 0; }
+  .ports { display: flex; flex-direction: column; gap: 6px; }
+  .port { display: flex; gap: 8px; align-items: flex-start; padding: 8px; border: 1px solid var(--line);
+          border-radius: 7px; cursor: pointer; }
+  .port.sel { border-color: var(--accent); }
+  .port input { margin-top: 3px; }
+  .port b { font-family: ui-monospace, Menlo, monospace; font-weight: 600; }
+  .port .st { font-size: 12.5px; color: var(--muted); }
+  .port .st.ok { color: var(--ok); } .port .st.warn { color: var(--warn); } .port .st.bad { color: var(--bad); }
+  .manual { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+  .manual input { flex: 1; }
+  .checks { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+  .checks li { display: grid; grid-template-columns: 18px 84px minmax(0, 1fr); gap: 6px; font-size: 12.5px; align-items: baseline; }
+  .checks .ic { font-weight: 700; text-align: center; }
+  .checks .ok .ic { color: var(--ok); } .checks .warn .ic { color: var(--warn); }
+  .checks .fail .ic { color: var(--bad); } .checks .info .ic { color: var(--muted); }
+  .checks .nm { color: var(--ink); } .checks .dt { color: var(--muted); word-break: break-all; }
+  .checks .fail .dt { color: var(--bad); }
+  .sum { font-size: 12.5px; margin-top: 8px; font-weight: 600; }
+  .sum.ok { color: var(--ok); } .sum.bad { color: var(--bad); } .sum.warn { color: var(--warn); }
+  details.explain { font-size: 12.5px; color: var(--muted); margin: -4px 0 12px 22px; }
+  details.explain summary { cursor: pointer; }
+  details.explain ul { margin: 6px 0 0; padding-left: 18px; }
+  label.check { display: flex; gap: 6px; align-items: center; margin: 8px 0 12px; user-select: none; }
+  progress { width: 100%; height: 6px; margin-top: 10px; }
+  .status { font-weight: 600; font-size: 13px; }
+  .status.ok { color: var(--ok); } .status.bad { color: var(--bad); }
+  .term { display: flex; flex-direction: column; height: calc(100vh - 120px); min-height: 460px; }
+  @media (max-width: 860px) { .term { height: 70vh; } }
+  .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  #term { flex: 1; min-height: 0; background: var(--term-bg); border-radius: 8px; padding: 8px 2px 8px 10px; }
+  #term .xterm { height: 100%; }
+  #termState { font-size: 12px; font-weight: 400; color: var(--muted); }
+  .keys { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .keys th { text-align: left; color: var(--muted); font-weight: 600; padding: 8px 0 2px; }
+  .keys td { padding: 3px 0; border-top: 1px solid var(--line); vertical-align: top; }
+  .keys td:first-child { white-space: nowrap; padding-right: 10px; width: 1%; }
+  kbd { font: 600 12px ui-monospace, Menlo, monospace; padding: 0 5px; border: 1px solid var(--line);
+        border-radius: 4px; background: var(--bg); }
+</style>
+</head>
+<body>
+<header>
+  <h1>MicroDuck 工作台</h1>
+  <span id="devChip" class="chip"><span class="dot"></span><span id="devText">未连接</span></span>
+  <button id="connect">连接机器人</button>
+</header>
+<main>
+  <div class="col">
+    <section>
+      <h2>环境检查<span class="spacer"></span><button id="recheck" class="ghost small" disabled>重新检查</button></h2>
+      <ul id="checks" class="checks"></ul>
+      <p id="checkSum" class="sum"></p>
+    </section>
+
+    <section>
+      <h2>固件包</h2>
+      <select id="release" hidden></select>
+      <p id="noRelease" class="meta" hidden>没有可用的发布包，请从电脑选文件。</p>
+      <details id="other" style="margin-top:8px">
+        <summary class="meta" style="display:list-item;cursor:pointer">从电脑选其他文件</summary>
+        <input id="file" type="file" accept=".tar.gz,.tgz,application/gzip" style="margin-top:6px;max-width:100%">
+      </details>
+      <p id="fileMeta" class="meta"></p>
+    </section>
+
+    <section>
+      <h2>舵机串口<span class="spacer"></span><button id="scan" class="ghost small" disabled>重新扫描</button></h2>
+      <div id="ports" class="ports"><p class="meta">连接机器人后自动扫描。</p></div>
+      <div class="manual">
+        <input id="manualPort" type="text" placeholder="或手动填写，如 /dev/ttyS9">
+      </div>
+    </section>
+
+    <section>
+      <h2>安装</h2>
+      <label class="check"><input id="profile" type="checkbox" checked> 写入 HD1910 实机参数</label>
+      <details class="explain">
+        <summary>这是做什么？</summary>
+        把这台 HD1910 鸭子实机调好的设置写进 robotd 配置，写完重启并逐项核对，最后显示 OK 或哪项不对。旧配置会先备份。
+        <ul>
+          <li>舵机 P=5、D=0（模型就是按这个训练的）；翻滚时临时提到 P=6</li>
+          <li>腿、头的动作平滑 0.7 / 0.5，按电池电压补偿出力</li>
+          <li>站着不动时动作缩小到 0.7，止住抖动</li>
+          <li>摔倒后由站立模型负责起身，站稳 1 秒交回行走模型</li>
+          <li>坐下用新坐站模型，站起用旧模型</li>
+        </ul>
+        不勾：只装程序和模型，配置保持机器人上原来的样子（第一次装时用默认配置）。
+      </details>
+      <label class="check"><input id="enable" type="checkbox"> 装完启用模型（站立、走路、坐下等）</label>
+      <details class="explain">
+        <summary>为什么默认不开？</summary>
+        第一次装的机器人，配置里模型是关着的（policy.enabled = false），方便先检查舵机总线。这时程序和模型都装好了，但 robotd 不会驱动机器人站立、走路。确认舵机都正常后勾上它再装一次，或在终端里运行"启用模型"。
+      </details>
+      <button id="flash" disabled>安装并启动</button>
+      <span id="flashStatus" class="status"></span>
+      <progress id="progress" value="0" max="1" hidden></progress>
+      <p id="flashHint" class="meta"></p>
+    </section>
+    <section>
+      <h2>手柄键位</h2>
+      <p class="meta" style="margin:0 0 4px">官方手柄和 CodexPad-S10 一样。S10 的 ✕ ○ □ △ 对应 A B X Y。</p>
+      <table class="keys">
+        <tr><th colspan="2">起立和姿态</th></tr>
+        <tr><td><kbd>Start</kbd></td><td>第一次按起立，之后开 / 关模型</td></tr>
+        <tr><td><kbd>Start</kbd> 按住 1.5 秒</td><td>回初始姿态，模型关掉（坐着就保持坐着）</td></tr>
+        <tr><td><kbd>✕</kbd> / <kbd>A</kbd></td><td>坐下 ↔ 站起</td></tr>
+        <tr><th colspan="2">动作</th></tr>
+        <tr><td><kbd>○</kbd> / <kbd>B</kbd></td><td>捡东西</td></tr>
+        <tr><td><kbd>△</kbd> / <kbd>Y</kbd></td><td>兴奋</td></tr>
+        <tr><td><kbd>L1</kbd> <kbd>R1</kbd></td><td>点头“是” / 摇头“不”</td></tr>
+        <tr><td><kbd>□</kbd> / <kbd>X</kbd></td><td>默认没绑</td></tr>
+        <tr><td><kbd>L2</kbd> <kbd>R2</kbd></td><td>张嘴；R2 同时嘎嘎叫（S10 只有全开 / 全闭）</td></tr>
+        <tr><th colspan="2">方向键选摇杆用途</th></tr>
+        <tr><td><kbd>←</kbd></td><td>走路：前后、横移、转向</td></tr>
+        <tr><td><kbd>→</kbd></td><td>边走边看：左摇杆走，右摇杆转头</td></tr>
+        <tr><td><kbd>↑</kbd></td><td>只动头，身体不动</td></tr>
+        <tr><td><kbd>↓</kbd></td><td>身体姿态：左摇杆下蹲、侧倾，右摇杆转头</td></tr>
+        <tr><th colspan="2">其他</th></tr>
+        <tr><td><kbd>Home</kbd></td><td>开关补光灯（有灯的板）</td></tr>
+        <tr><td><kbd>Select</kbd> 按住 2 秒</td><td>坐下、卸力、舵机重启</td></tr>
+        <tr><td><kbd>Select</kbd> 按住 4 秒</td><td>做完上一步后关机</td></tr>
+        <tr><td>手柄断开</td><td>叫一声，1 秒后自己坐下；回来后按 ✕ 站起</td></tr>
+      </table>
+      <p class="meta">第一次用：官方手柄进配对模式后点终端上方“配对官方手柄”；S10 开机后按住 Start + ✕ 到蓝灯常亮。</p>
+    </section>
+  </div>
+
+  <section class="term">
+    <h2>终端<span id="termState"></span><span class="spacer"></span>
+      <button id="ctrlc" class="ghost small" disabled title="中断当前命令">Ctrl+C</button>
+      <button id="clear" class="ghost small">清屏</button></h2>
+    <div class="presets" id="presets"></div>
+    <div id="term"></div>
+  </section>
+</main>
+
+<script type="module">
+import { Adb, AdbDaemonTransport, AdbDaemonWebUsbDeviceManager, AdbWebCredentialStore } from "./vendor/adb.bundle.js";
+import { Terminal, FitAddon } from "./vendor/term.bundle.js";
+
+const $ = (id) => document.getElementById(id);
+
+// ------------------------------------------------------------------ the terminal
+// One real shell on the robot (a PTY over ADB) shown with xterm.js. You type into it; the
+// workbench types its commands into the same shell, so everything it does is visible and can be
+// interrupted with Ctrl+C. Two invisible escape sequences (OSC 777) tell the page what the shell is
+// doing: "md-prompt" is part of the prompt (the shell is waiting for a command) and
+// "md-done;<id>;<exit code>" is printed after each command the workbench typed.
+
+const term = new Terminal({
+  fontFamily: 'ui-monospace, Menlo, "SF Mono", Consolas, monospace', fontSize: 13, cursorBlink: true,
+  scrollback: 5000, allowProposedApi: false,
+  theme: { background: getComputedStyle(document.documentElement).getPropertyValue("--term-bg").trim() || "#15161a" },
+});
+const fit = new FitAddon();
+term.loadAddon(fit);
+term.open($("term"));
+const enc = new TextEncoder();
+function out(text, cls) {   // a note from the workbench itself, not from the robot
+  const color = cls === "cmd" ? "\x1b[36m" : cls === "dim" ? "\x1b[90m" : "";
+  term.write(color + text.replace(/\r?\n/g, "\r\n") + (color ? "\x1b[0m" : ""));
+}
+out("连接机器人后，这里就是机器人上的终端：可以直接输入命令，工作台执行的命令也会显示在这里。\n", "dim");
+
+let pty = null, ptyWriter = null, canResize = false, atPrompt = false, seq = 0;
+const waiters = new Map();      // command id -> resolve(exit code | null)
+const promptWaiters = [];
+term.parser.registerOscHandler(777, (data) => {
+  if (data === "md-prompt") { atPrompt = true; promptWaiters.splice(0).forEach((r) => r(true)); showTermState(); }
+  else if (data.startsWith("md-done;")) {
+    const [, id, rc] = data.split(";");
+    waiters.get(id)?.(Number(rc)); waiters.delete(id);
+  }
+  return true;
+});
+function showTermState() {
+  $("termState").textContent = !adb ? "" : !pty ? "（未打开）" : atPrompt ? "（空闲）" : "（正在运行命令）";
+}
+function fitTerm() {
+  try { fit.fit(); } catch {}
+  if (pty && canResize) pty.resize(term.rows, term.cols).catch(() => {});
+}
+new ResizeObserver(fitTerm).observe($("term"));
+
+async function openShell() {
+  if (pty || !adb) return;
+  const sp = adb.subprocess.shellProtocol;
+  pty = sp?.isSupported ? await sp.pty({ terminalType: "xterm-256color" }) : await adb.subprocess.noneProtocol.pty();
+  canResize = typeof pty.resize === "function";
+  ptyWriter = pty.input.getWriter();
+  atPrompt = false;
+  const reader = pty.output.getReader();
+  (async () => {
+    try { for (;;) { const { done, value } = await reader.read(); if (done) break; term.write(value); } } catch {}
+  })();
+  pty.exited.then(() => {
+    pty = null; ptyWriter = null; atPrompt = false;
+    waiters.forEach((r) => r(null)); waiters.clear();
+    if (adb) out("\n[终端已退出，按任意键重新打开]\n", "dim");
+    showTermState(); refresh();
+  });
+  // helper the workbench calls after each command, and the prompt marker
+  await push("/tmp/md-done", new Blob(["#!/bin/sh\nprintf '\\033]777;md-done;%s;%s\\007' \"$1\" \"$2\"\n"]), 0o755);
+  fitTerm();
+  await ptyWriter.write(enc.encode(
+    `stty rows ${term.rows} cols ${term.cols} 2>/dev/null; ` +
+    `PS1="$(printf '\\001\\033]777;md-prompt\\007\\002')\${PS1:-# }"; clear\n`));
+  showTermState(); refresh();
+}
+term.onData(async (d) => {
+  if (!adb) return;
+  if (!pty) { await openShell(); return; }
+  if (/[\r\n]/.test(d)) { atPrompt = false; showTermState(); }
+  ptyWriter?.write(enc.encode(d)).catch(() => {});
+});
+const waitPrompt = (ms) => atPrompt ? Promise.resolve(true)
+  : new Promise((res) => { promptWaiters.push(res); setTimeout(() => res(false), ms); });
+
+// Type a command into the shell. With wait, resolves to its exit code (null if the shell went away).
+async function typeCmd(command, { wait = true } = {}) {
+  if (!adb) return null;
+  if (!pty) await openShell();
+  if (!(await waitPrompt(1500))) {
+    out("\n[终端正在运行别的命令：等它结束，或按 Ctrl+C 中断后再试]\n", "dim");
+    return null;
+  }
+  const id = String(++seq);
+  const done = new Promise((res) => waiters.set(id, res));
+  atPrompt = false; showTermState();
+  // Ctrl+U first: whatever was half typed at the prompt is cleared, not run together with this
+  await ptyWriter.write(enc.encode(`\x15${command}; /tmp/md-done ${id} $?\r`));
+  term.focus();
+  return wait ? done : undefined;
+}
+$("ctrlc").addEventListener("click", () => { ptyWriter?.write(enc.encode("\x03")).catch(() => {}); term.focus(); });
+$("clear").addEventListener("click", () => { term.clear(); term.focus(); });
+const setStatus = (el, text, cls = "") => { el.textContent = text; el.className = "status " + cls; };
+const mb = (n) => (n / 1048576).toFixed(1) + " MB";
+const when = (s) => new Date(s * 1000).toLocaleString("zh-CN", { hour12: false });
+
+let adb = null, pkg = null, pkgSha = null, releases = [], busy = false, port = null;
+let checksFail = null;   // null = not checked yet, else the number of failed items
+
+function refresh() {
+  const on = !!adb;
+  $("connect").textContent = on ? "断开" : "连接机器人";
+  $("scan").disabled = !on || busy;
+  $("recheck").disabled = !on || busy;
+  $("ctrlc").disabled = !pty;
+  document.querySelectorAll("#presets button").forEach((b) => (b.disabled = !on || busy));
+  showTermState();
+  const p = chosenPort();
+  $("flash").disabled = !(on && pkg && pkgSha && p && checksFail === 0) || busy;
+  $("flashHint").textContent = !on ? "先连接机器人" : checksFail === null ? "等环境检查完成"
+    : checksFail ? "环境检查有不通过的项，处理后点“重新检查”" : !pkg ? "先选固件包" : !p ? "先选或填写舵机串口" : `将用 ${p}`;
+}
+
+// ------------------------------------------------------------------ running things on the robot
+
+async function sh(command) { return (await adb.subprocess.noneProtocol.spawnWaitText(command)).trim(); }
+
+async function push(filename, blob, permission, withProgress) {
+  const sync = await adb.sync();
+  try {
+    let sent = 0;
+    const stream = blob.stream().pipeThrough(new TransformStream({
+      transform(chunk, ctl) {
+        sent += chunk.byteLength;
+        if (withProgress) $("progress").value = sent / blob.size;
+        ctl.enqueue(chunk);
+      },
+    }));
+    await sync.write({ filename, file: stream, permission, mtime: Math.floor(Date.now() / 1000) });
+  } finally {
+    await sync.dispose();
+  }
+}
+const asset = async (name) => (await fetch(name, { cache: "no-store" })).blob();
+
+// ------------------------------------------------------------------ environment check
+
+const ICON = { ok: "✓", warn: "!", fail: "✗", info: "·" };
+function renderChecks(rows) {
+  const ul = $("checks");
+  ul.innerHTML = "";
+  for (const [st, name, detail] of rows) {
+    const li = document.createElement("li");
+    li.className = st;
+    li.innerHTML = '<span class="ic"></span><span class="nm"></span><span class="dt"></span>';
+    li.querySelector(".ic").textContent = ICON[st] ?? "?";
+    li.querySelector(".nm").textContent = name;
+    li.querySelector(".dt").textContent = detail;
+    ul.appendChild(li);
+  }
+}
+function localChecks() {
+  return [
+    window.isSecureContext ? ["ok", "页面", "安全来源，可以用 USB"] : ["fail", "页面", "要用 https 或 localhost 打开，USB 才能用"],
+    navigator.usb ? ["ok", "浏览器", "支持 WebUSB"] : ["fail", "浏览器", "不支持 WebUSB，请用电脑上的 Chrome 或 Edge"],
+    adb ? ["ok", "连接", "已通过 USB（ADB）连上"] : ["info", "连接", "还没连接机器人"],
+  ];
+}
+function summarize(rows) {
+  const fail = rows.filter((r) => r[0] === "fail").length, warn = rows.filter((r) => r[0] === "warn").length;
+  const el = $("checkSum");
+  el.className = "sum " + (fail ? "bad" : warn ? "warn" : "ok");
+  el.textContent = fail ? `${fail} 项不通过，不能安装` : warn ? `可以安装，有 ${warn} 项请留意` : "全部通过";
+  return fail;
+}
+async function runChecks() {
+  const local = localChecks();
+  if (!adb) { renderChecks(local); $("checkSum").textContent = ""; checksFail = null; refresh(); return; }
+  busy = true; refresh();
+  renderChecks([...local, ["info", "机器人", "检查中…"]]);
+  let rows = local;
+  try {
+    await push("/tmp/microduck-check.sh", await asset("check.sh"), 0o755);
+    const text = await sh("sh /tmp/microduck-check.sh 2>&1");
+    const remote = text.split("\n").map((l) => l.split("|")).filter((r) => r.length >= 3 && ICON[r[0]])
+      .map(([st, name, ...rest]) => [st, name, rest.join("|")]);
+    rows = remote.length ? [...local, ...remote] : [...local, ["fail", "机器人", "检查脚本没有输出：" + text.slice(0, 200)]];
+  } catch (e) {
+    rows = [...local, ["fail", "机器人", "检查出错：" + e]];
+  }
+  renderChecks(rows);
+  checksFail = summarize(rows);
+  busy = false; refresh();
+}
+$("recheck").addEventListener("click", async () => { await runChecks(); await scan(); });
+renderChecks(localChecks());
+
+// ------------------------------------------------------------------ connection
+
+$("connect").addEventListener("click", async () => {
+  if (adb) { try { await adb.close(); } catch {} return; }
+  const manager = AdbDaemonWebUsbDeviceManager.BROWSER;
+  const chip = (t, cls = "") => { $("devText").textContent = t; $("devChip").className = "chip " + cls; };
+  if (!manager) { chip("这个浏览器不支持 WebUSB，请用 Chrome 或 Edge", "bad"); return; }
+  try {
+    const device = await manager.requestDevice();
+    if (!device) return;
+    chip("连接中…");
+    const connection = await device.connect();
+    const transport = await AdbDaemonTransport.authenticate({
+      serial: device.serial, connection, credentialStore: new AdbWebCredentialStore("MicroDuck 工作台"),
+    });
+    adb = new Adb(transport);
+    transport.disconnected.then(() => {
+      adb = null; pty = null; ptyWriter = null; atPrompt = false; busy = false; checksFail = null;
+      waiters.forEach((r) => r(null)); waiters.clear();
+      chip("已断开", "bad"); out("\n[已断开]\n", "dim"); renderChecks(localChecks()); $("checkSum").textContent = ""; refresh();
+    });
+    const info = await sh("echo $(id -un)@$(uname -n); readlink /opt/robot/daemon/current 2>/dev/null | sed 's|.*/||' || true");
+    const [who, rel] = info.split("\n");
+    chip(`${who}${rel ? " · " + rel : " · 还没装过固件"}`, "ok");
+    out(`已连接 ${device.serial}（${who}）\n`, "dim");
+    refresh();
+    await openShell();
+    await runChecks();
+    await scan();
+  } catch (e) {
+    adb = null;
+    const busyUsb = /claim|busy|access|in use/i.test(String(e));
+    chip(busyUsb ? "USB 被占用：先在电脑上运行 adb kill-server" : "连接失败：" + e, "bad");
+    refresh();
+  }
+});
+
+// ------------------------------------------------------------------ serial port discovery
+
+function chosenPort() {
+  const manual = $("manualPort").value.trim();
+  return manual || port;
+}
+$("manualPort").addEventListener("input", () => {
+  document.querySelectorAll(".port").forEach((r) => r.classList.toggle("sel", false));
+  document.querySelectorAll(".port input").forEach((r) => (r.checked = false));
+  if (!$("manualPort").value.trim()) restoreChoice();
+  refresh();
+});
+
+let scanned = [];
+function restoreChoice() {
+  const rows = document.querySelectorAll(".port");
+  rows.forEach((r) => { const on = r.dataset.port === port; r.classList.toggle("sel", on); r.querySelector("input").checked = on; });
+}
+function renderPorts() {
+  const box = $("ports");
+  if (!scanned.length) { box.innerHTML = '<p class="meta">没找到串口。</p>'; return; }
+  box.innerHTML = "";
+  for (const r of scanned) {
+    let st, cls;
+    if (r.in_use_by) { st = `${r.in_use_by} 正在用${r.configured ? "（当前配置）" : ""}`; cls = r.in_use_by.includes("robotd") ? "ok" : "warn"; }
+    else if (r.error) { st = "打不开：" + r.error; cls = "bad"; }
+    else if (r.servos.length) { st = `找到 ${r.servos.length} 个设备：${r.servos.join(" ")}${r.configured ? "（当前配置）" : ""}`; cls = "ok"; }
+    else { st = `没有舵机回应${r.configured ? "（当前配置）" : ""}`; cls = r.configured ? "warn" : ""; }
+    const row = document.createElement("label");
+    row.className = "port"; row.dataset.port = r.port;
+    row.innerHTML = `<input type="radio" name="port"><div><b></b><div class="st ${cls}"></div></div>`;
+    row.querySelector("b").textContent = r.port;
+    row.querySelector(".st").textContent = st;
+    row.querySelector("input").addEventListener("change", () => { port = r.port; $("manualPort").value = ""; restoreChoice(); refresh(); });
+    box.appendChild(row);
+  }
+  restoreChoice();
+}
+
+async function scan() {
+  if (!adb || busy) return;
+  busy = true; refresh();
+  $("ports").innerHTML = '<p class="meta">扫描中…</p>';
+  try {
+    await push("/tmp/microduck-probe.py", await asset("probe.py"), 0o755);
+    const text = await sh("python3 /tmp/microduck-probe.py 2>&1 || echo '{\"fail\": true}'");
+    scanned = [];
+    let conf = null, fail = null;
+    for (const line of text.split("\n")) {
+      try {
+        const j = JSON.parse(line);
+        if (j.port) scanned.push(j);
+        else if (j.done) conf = j.configured;
+        else if (j.fail) fail = text;
+      } catch { if (line.trim()) fail = (fail || "") + line + "\n"; }
+    }
+    if (fail && !scanned.length) {
+      $("ports").innerHTML = '<p class="meta"></p>';
+      $("ports").firstChild.textContent = "扫描失败（机器人上需要 python3）：\n" + fail.slice(0, 400);
+    }
+    // the bus robotd is driving, else the port with the most answers, else what the config says
+    const best = scanned.find((r) => r.configured && r.in_use_by?.includes("robotd"))
+      || [...scanned].filter((r) => r.servos.length).sort((a, b) => b.servos.length - a.servos.length)[0]
+      || scanned.find((r) => r.configured);
+    port = best ? best.port : (conf && !conf.includes("SET-SERVO") ? conf : null);
+    if (scanned.length) renderPorts();
+  } catch (e) {
+    $("ports").innerHTML = '<p class="meta"></p>';
+    $("ports").firstChild.textContent = "扫描出错：" + e;
+  } finally {
+    busy = false; refresh();
+  }
+}
+$("scan").addEventListener("click", scan);
+
+// ------------------------------------------------------------------ firmware packages
+
+function showPkg() {
+  $("fileMeta").textContent = pkg ? `${pkg.name}\n${mb(pkg.size)}${pkg.mtime ? " · 打包于 " + when(pkg.mtime) : ""}\nSHA-256 ${pkgSha ?? "计算中…"}` : "";
+}
+function useRelease(i) {
+  const r = releases[i];
+  pkg = { name: r.file, size: r.size, mtime: r.mtime, url: "releases/" + encodeURIComponent(r.file) };
+  pkgSha = r.sha256; showPkg(); refresh();
+}
+async function sha256(blob) {
+  const d = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+(async () => {
+  try { const r = await fetch("releases.json", { cache: "no-store" }); releases = r.ok ? await r.json() : []; }
+  catch { releases = []; }
+  if (!releases.length) { $("noRelease").hidden = false; $("other").open = true; return; }
+  const sel = $("release");
+  sel.innerHTML = releases.map((r, i) => `<option value="${i}">${i === 0 ? "最新 · " : ""}${r.file}</option>`).join("");
+  sel.hidden = false;
+  sel.addEventListener("change", () => useRelease(Number(sel.value)));
+  useRelease(0);
+})();
+$("profile").addEventListener("change", () => { $("enable").disabled = !$("profile").checked; if (!$("profile").checked) $("enable").checked = false; });
+$("file").addEventListener("change", async () => {
+  const f = $("file").files[0];
+  if (!f) { if (releases.length) useRelease(Number($("release").value)); return; }
+  pkg = f; pkgSha = null; showPkg(); refresh();
+  pkgSha = await sha256(f); showPkg(); refresh();
+});
+// The package from Pages, with progress. github.io can be slow or stall from some networks, so:
+// bytes and speed on screen, a stall (no data for STALL_MS) aborts and retries, and the bytes
+// once verified are kept for the session so a second install does not download again.
+const STALL_MS = 30000, TRIES = 3;
+let pkgCache = null; // { sha, blob }
+async function download(url, onProgress) {
+  const ctl = new AbortController();
+  let timer = setTimeout(() => ctl.abort(), STALL_MS);
+  const poke = () => { clearTimeout(timer); timer = setTimeout(() => ctl.abort(), STALL_MS); };
+  try {
+    // no-cache: the browser may keep a copy but must ask the server whether it is still current.
+    const res = await fetch(url, { cache: "no-cache", signal: ctl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const total = Number(res.headers.get("content-length")) || 0;
+    const reader = res.body.getReader();
+    const parts = []; let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      poke(); parts.push(value); got += value.byteLength; onProgress(got, total);
+    }
+    return new Blob(parts);
+  } catch (e) {
+    throw ctl.signal.aborted ? new Error(`${STALL_MS / 1000} 秒没有收到数据`) : e;
+  } finally { clearTimeout(timer); }
+}
+async function pkgBlob() {
+  if (pkg instanceof Blob) return pkg;
+  if (pkgCache && pkgCache.sha === pkgSha) { out(`用已下载的 ${pkg.name}\n`, "dim"); return pkgCache.blob; }
+  $("progress").hidden = false; $("progress").value = 0;
+  let last = "";
+  for (let i = 1; i <= TRIES; i++) {
+    out(`下载 ${pkg.name}（${mb(pkg.size)}）${i > 1 ? `，第 ${i} 次` : ""}…\n`, "dim");
+    const t0 = performance.now();
+    try {
+      const blob = await download(pkg.url, (got, total) => {
+        const all = total || pkg.size || 0;
+        if (all) $("progress").value = got / all;
+        const s = (performance.now() - t0) / 1000, rate = s > 0 ? got / s : 0;
+        setStatus($("flashStatus"), `下载固件包 ${mb(got)}${all ? " / " + mb(all) : ""}（${mb(rate)}/s）`);
+      });
+      setStatus($("flashStatus"), "校验固件包…");
+      if ((await sha256(blob)) === pkgSha) { pkgCache = { sha: pkgSha, blob }; return blob; }
+      last = "校验不一致（文件和页面上的 SHA-256 对不上，可能刚发布了新包）";
+    } catch (e) { last = String(e.message || e); }
+    out(`下载失败：${last}\n`, "dim");
+  }
+  throw new Error(`固件包下载失败（${last}）。网络慢时可以先用浏览器直接下载 ${location.href.replace(/[^/]*$/, "")}${pkg.url}，再用"从电脑选其他文件"安装`);
+}
+
+// ------------------------------------------------------------------ install
+
+$("flash").addEventListener("click", async () => {
+  const p = chosenPort();
+  if (!/^\/dev\/[A-Za-z0-9_.\/-]+$/.test(p)) { setStatus($("flashStatus"), "串口写法不对：" + p, "bad"); return; }
+  busy = true; refresh();
+  setStatus($("flashStatus"), "进行中…");
+  try {
+    const blob = await pkgBlob();
+    out(`推送 ${pkg.name}…\n`, "dim");
+    setStatus($("flashStatus"), "推送到机器人…");
+    $("progress").hidden = false; $("progress").value = 0;
+    await push("/tmp/microduck-pkg.tar.gz", blob, 0o644, true);
+    await push("/tmp/microduck-flash.sh", await asset("flash.sh"), 0o755);
+  } catch (e) {
+    busy = false; $("progress").hidden = true; refresh();
+    out(`出错：${e}\n`, "dim"); setStatus($("flashStatus"), "出错：" + e, "bad");
+    return;
+  }
+  $("progress").hidden = true;
+  out(`安装 ${pkg.name}（串口 ${p}）\n`, "cmd");
+  const code = await typeCmd(`sh /tmp/microduck-flash.sh ${pkgSha} ${p} ${$("profile").checked ? 1 : 0} ${$("profile").checked && $("enable").checked ? 1 : 0}`);
+  busy = false; refresh();
+  if (code === 0) setStatus($("flashStatus"), "完成：固件已安装并在运行", "ok");
+  else setStatus($("flashStatus"), code === null ? "已停止" : `没有成功（退出码 ${code}），看终端输出`, "bad");
+  const rel = adb ? await sh("readlink /opt/robot/daemon/current 2>/dev/null | sed 's|.*/||'") : "";
+  if (rel) $("devText").textContent = $("devText").textContent.replace(/ · .*/, " · " + rel);
+});
+
+// ------------------------------------------------------------------ terminal
+
+const PRESETS = [
+  ["robotd 状态", "systemctl status robotd --no-pager -l | head -n 20"],
+  ["最近日志", "journalctl -u robotd -n 60 --no-pager"],
+  ["跟踪日志", "journalctl -u robotd -f -n 20 --no-pager"],
+  ["模型槽", "robotctl policy list"],
+  ["启用模型", "p=$(ls -d /tmp/microduck-pkg/*/ 2>/dev/null | head -n 1); if [ -n \"$p\" ]; then \"$p/apply-hd1910-profile.sh\" --enable-policies; else echo '先在这里装一次固件'; fi"],
+  ["配置核对", "p=$(ls -d /tmp/microduck-pkg/*/ 2>/dev/null | head -n 1); if [ -n \"$p\" ]; then \"$p/apply-hd1910-profile.sh\" --check; else echo '先在这里装一次固件，才有核对脚本'; fi"],
+  ["重启 robotd", "systemctl restart robotd && sleep 2 && systemctl is-active robotd"],
+  ["版本", "robotctl version"],
+  ["磁盘", "df -h / /tmp /opt 2>/dev/null"],
+  ["手柄状态", "systemctl is-active padd s10-pad 2>/dev/null | paste -sd' ' | sed 's/^/padd、s10-pad：/'; s=$(cat /var/lib/robot/s10-pad.address 2>/dev/null); echo \"记住的 S10：${s:-还没有（S10 上按住 Start + ✕ 连接）}\"; echo 已配对的蓝牙手柄：; bluetoothctl devices Paired 2>/dev/null; journalctl -u padd -u s10-pad -n 12 --no-pager -o cat"],
+  ["配对官方手柄", "pad-pair"],
+  ["配对 S10", "if ! systemctl is-active -q s10-pad; then echo 's10-pad 没在运行，先点\u201c手柄状态\u201d看原因'; else systemctl restart s10-pad; echo '在 S10 上：开机，按住 Start + ✕，直到蓝灯常亮（等 30 秒）…'; if timeout 30 journalctl -u s10-pad -f -n 0 -o cat | grep -m1 -q '\"connected\"'; then echo '已连上，以后开机会自动连这个 S10'; else echo '30 秒内没连上：确认 S10 已开机、离机器人近、按住的是 Start + ✕，再点一次'; fi; fi"],
+  ["手机蓝牙", "systemctl is-active duck-ble | sed 's/^/duck-ble：/'; a=$(bluetoothctl show 2>/dev/null | sed -n 's/^Controller \\([0-9A-F:]*\\).*/\\1/p' | head -n 1 | tr -d :); echo \"手机上找：MicroDuck-$(printf %s \"$a\" | tail -c 4)\"; echo 已配对的设备：; bluetoothctl devices Paired 2>/dev/null; journalctl -u duck-ble -n 12 --no-pager -o cat"],
+  ["开放手机配对", "python3 -I /opt/robot/ble/duck-ble.py --open-pairing"],
+  ["S10 按键测试", "systemctl stop s10-pad; echo '按 S10 的键、推摇杆看数值，Ctrl+C 结束'; python3 -I /opt/robot/ble/s10-pad.py --show; systemctl start s10-pad"],
+];
+for (const [name, command] of PRESETS) {
+  const b = document.createElement("button");
+  b.className = "ghost small"; b.textContent = name; b.title = command; b.disabled = true;
+  b.addEventListener("click", () => typeCmd(command, { wait: false }));
+  $("presets").appendChild(b);
+}
+
+refresh();
+</script>
+</body>
+</html>

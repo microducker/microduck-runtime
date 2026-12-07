@@ -1,0 +1,270 @@
+{
+  "schema_version": 2,
+  "model_api": 1,
+  "obs_len": 61,
+  "action_len": 14,
+  "robot": {
+    "model": "microduck",
+    "servos": "hd1910",
+    "control_hz": 50,
+    "mass_g": 835
+  },
+  "set": "hd1910-m835",
+  "description": "FeeTech HD-1910 MicroDuck policies, measured mass 835 g. Trained on official microduck_rl @8d0db749 with the HD1910 adaptation layer. NOT for XL330 robots. All from scratch except roulade (warm start from the official roulade.onnx).",
+  "policies": [
+    {
+      "file": "velstand.onnx",
+      "kind": "perpetual",
+      "slot": "walk",
+      "description": "HD1910 velstand: walks on a twist, stands at zero, gets up after a fall. The walk slot's default file.",
+      "command": {
+        "encoding": "constant",
+        "twist": "vx, vy (m/s), vyaw (rad/s); trained |vx|<=0.4 |vy|<=0.3 |vyaw|<=1.0",
+        "head": "neck_pitch, head_pitch, head_yaw, head_roll offsets from home, rad",
+        "body": "z, roll, pitch (x, y, yaw zero)"
+      },
+      "sha256": "a2547209009286e966093c77ecc9a40f4a0e1e8931bd6b97c5f50c88d823dcae",
+      "training": {
+        "task_id": "Mjlab-VelStand-Rough-Backlash-MicroDuck",
+        "repo": "pollen-robotics/microduck_rl",
+        "commit": "8d0db7491",
+        "adaptation": "microduck-training src/microduck_hd1910 (local; HEAD bc1a431, working tree not clean at training time)",
+        "run": "logs/rsl_rl/hd1910_velstand/2026-11-26_14-36-37_velstand_m835/model_2500.pt",
+        "checkpoint": 2500,
+        "actuator": "feetech_hd1910_bam_m6, param set default (sha256 ef2d51adfb1c), firmware P 5.0 D 0",
+        "command_delay_steps_5ms": "0,6",
+        "mass_g": 835,
+        "action_scale_trained": 1.0,
+        "trained": "2026-11-25/26"
+      },
+      "entry_pose": "standing"
+    },
+    {
+      "file": "alpha_walking.onnx",
+      "kind": "perpetual",
+      "slot": "walk",
+      "description": "HD1910 walk only (the velstand teacher). Not loaded by default; robotctl policy load walk <path> to try it.",
+      "command": {
+        "encoding": "constant",
+        "twist": "vx, vy, vyaw",
+        "head": "offsets from home",
+        "body": "z, roll, pitch"
+      },
+      "sha256": "932a0bfc529b5eed26a4fb697f703a9fb7f429be93b60f2ecee2453fb4085eed",
+      "training": {
+        "task_id": "Mjlab-Velocity-Rough-Backlash-MicroDuck",
+        "repo": "pollen-robotics/microduck_rl",
+        "commit": "8d0db7491",
+        "adaptation": "microduck-training src/microduck_hd1910 (local; HEAD bc1a431, working tree not clean at training time)",
+        "run": "logs/rsl_rl/hd1910_velocity/2026-11-25_21-46-06_walk_m835/model_3999.pt",
+        "checkpoint": 3999,
+        "actuator": "feetech_hd1910_bam_m6, param set default (sha256 ef2d51adfb1c), firmware P 5.0 D 0",
+        "command_delay_steps_5ms": "1,6",
+        "mass_g": 835,
+        "action_scale_trained": 1.0,
+        "trained": "2026-11-25/26"
+      },
+      "entry_pose": "standing"
+    },
+    {
+      "file": "alpha_stand.onnx",
+      "kind": "perpetual",
+      "slot": "stand",
+      "description": "HD1910 stand / get-up (the velstand teacher). Not loaded by default; the stand slot is empty with velstand.",
+      "command": {
+        "encoding": "constant",
+        "twist": "zero",
+        "head": "offsets from home",
+        "body": "z, roll, pitch"
+      },
+      "sha256": "38ccbbfe5f3259d60863fd50d73c15f01c364222f3a7ac28bbffb43fee0fca8e",
+      "training": {
+        "task_id": "Mjlab-StandUp-Rough-Backlash-MicroDuck",
+        "repo": "pollen-robotics/microduck_rl",
+        "commit": "8d0db7491",
+        "adaptation": "microduck-training src/microduck_hd1910 (local; HEAD bc1a431, working tree not clean at training time)",
+        "run": "logs/rsl_rl/hd1910_microduck_stand/2026-11-25_21-46-05_stand_m835/model_9999.pt",
+        "checkpoint": 9999,
+        "actuator": "feetech_hd1910_bam_m6, param set default (sha256 ef2d51adfb1c), firmware P 5.0 D 0",
+        "command_delay_steps_5ms": "0,6",
+        "mass_g": 835,
+        "action_scale_trained": 1.0,
+        "trained": "2026-11-25/26"
+      },
+      "entry_pose": "standing"
+    },
+    {
+      "file": "alpha_sitstand.onnx",
+      "kind": "scripted",
+      "unwind_s": 2.5,
+      "ramp_s": 2.0,
+      "description": "HD1910 sit <-> stand on a posture flag (model_2000, 2026-11-28). Rise held for 2.5 s (training slews the target over 2.0 s). Sits quickly.",
+      "command": {
+        "encoding": "posture_flag",
+        "sit": 1.0,
+        "stand": 0.0,
+        "slot": "twist.vx",
+        "head": "live (offsets from home)",
+        "body": "unused (zeros)"
+      },
+      "sha256": "53e035faaa1eff295209c32da8d3942ee2aa6de2f616d479caba89d1486e6aad",
+      "training": {
+        "task_id": "Mjlab-SitStand-Flat-MicroDuck",
+        "repo": "pollen-robotics/microduck_rl",
+        "commit": "8d0db7491",
+        "adaptation": "microduck-training src/microduck_hd1910 (local; HEAD bc1a431, working tree not clean at training time)",
+        "run": "logs/rsl_rl/hd1910_microduck_sitstand/2026-11-28_09-43-12_sitstand_detstd_m835/model_2000.pt",
+        "checkpoint": 2000,
+        "actuator": "feetech_hd1910_bam_m6, param set default (sha256 ef2d51adfb1c), firmware P 5.0 D 0",
+        "command_delay_steps_5ms": "0,6",
+        "mass_g": 835,
+        "action_scale_trained": 1.0,
+        "trained": "2026-11-28",
+        "selection": "2026-11-28: model_2000, resumed from model_1250 with the action noise annealed to 0.03 and sit-entry terms. model_1250 only sat with training's action noise (deterministic, as on the robot: 13 % within 4.12 s); this one sits deterministically from alpha_stand / velstand. Sits faster (seated in about 0.76 s): expect a harder landing."
+      },
+      "entry_pose": "standing"
+    },
+    {
+      "file": "alpha_ground_pick.onnx",
+      "kind": "episodic",
+      "duration_s": 3.8,
+      "action_scale": 1.0,
+      "description": "HD1910 ground pick: mouth to the floor and back, 4 s cycle, handed back at 95% (training's rise ends at 80%).",
+      "command": {
+        "encoding": "phase",
+        "period_s": 4.0,
+        "end_phase": 0.95,
+        "idle": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "twist": "[cos 2pi phi, sin 2pi phi, 0]",
+        "head": "unused (zeros)",
+        "body": "unused (zeros)"
+      },
+      "sha256": "63ba8264258733b50dd7a16f4bb77c19b753dabc3509151494cbcb32938e8027",
+      "training": {
+        "task_id": "Mjlab-GroundPick-Flat-Backlash-MicroDuck",
+        "repo": "pollen-robotics/microduck_rl",
+        "commit": "8d0db7491",
+        "adaptation": "microduck-training src/microduck_hd1910 (local; HEAD bc1a431, working tree not clean at training time)",
+        "run": "logs/rsl_rl/hd1910_ground_pick/2026-11-26_07-14-40_groundpick_m835/model_2750.pt",
+        "checkpoint": 2750,
+        "actuator": "feetech_hd1910_bam_m6, param set default (sha256 ef2d51adfb1c), firmware P 5.0 D 0",
+        "command_delay_steps_5ms": "0,6",
+        "mass_g": 835,
+        "action_scale_trained": 1.0,
+        "trained": "2026-11-25/26"
+      },
+      "entry_pose": "standing"
+    },
+    {
+      "file": "roulade.onnx",
+      "kind": "episodic",
+      "duration_s": 3.0,
+      "chain": false,
+      "description": "HD1910 forward roll. Rehearsed in simulation with the real robotd (2026-11-27): one full roll, upright again about 1.2 s after the trigger, then the policy stands still; the 3 s window leaves margin. Not measured on hardware.",
+      "command": {
+        "encoding": "constant",
+        "idle": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "twist": "unused (zeros)",
+        "head": "unused (zeros)",
+        "body": "unused (zeros)"
+      },
+      "sha256": "313de87ca61fd7cbc3dd2cc30cfe97ce861be0758be0fcec76421608d14fcf23",
+      "training": {
+        "task_id": "Mjlab-Roulade-Flat-MicroDuck",
+        "repo": "pollen-robotics/microduck_rl",
+        "commit": "8d0db7491",
+        "adaptation": "microduck-training src/microduck_hd1910 (local; HEAD bc1a431, working tree not clean at training time)",
+        "run": "logs/rsl_rl/hd1910_microduck_roulade/2026-11-27_17-59-40_roulade_ws2_m835/model_3250.pt",
+        "checkpoint": 3250,
+        "actuator": "feetech_hd1910_bam_m6, param set default (sha256 ef2d51adfb1c), firmware P 5.0 D 0",
+        "command_delay_steps_5ms": "0,6",
+        "mass_g": 835,
+        "action_scale_trained": 1.0,
+        "trained": "2026-11-27",
+        "warm_start": "official roulade.onnx, pollen-robotics/microduck-policies@236d1835, 1000 iterations on HD1910 + 835 g, then resumed to 3999 (from-scratch runs never rolled)",
+        "selection": "training-side eval_roulade: 97 % full rolls from standing over 2048 episodes (model_999 of the first warm start: 92 %), 100 % upright afterwards; 3250 best of 1250..3998"
+      },
+      "entry_pose": "standing",
+      "action_scale": 1.0,
+      "gain_ratio": 1.2
+    },
+    {
+      "file": "ball_kick_left.onnx",
+      "name": "kick_left",
+      "kind": "episodic",
+      "duration_s": 1.5,
+      "chain": false,
+      "description": "HD1910 left-foot kick. Trained in 5 s episodes; 1.5 s window is a conservative guess, not measured.",
+      "command": {
+        "encoding": "constant",
+        "idle": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "twist": "unused (zeros)",
+        "head": "unused (zeros)",
+        "body": "unused (zeros)"
+      },
+      "sha256": "f0ae7bfb21bc59c511094365e744e1604a02081c4731051a6c8985f4a0e6802f",
+      "training": {
+        "task_id": "Mjlab-BallKick-Flat-Left-MicroDuck",
+        "repo": "pollen-robotics/microduck_rl",
+        "commit": "8d0db7491",
+        "adaptation": "microduck-training src/microduck_hd1910 (local; HEAD bc1a431, working tree not clean at training time)",
+        "run": "logs/rsl_rl/hd1910_ball_kick_left/2026-11-26_13-49-31_kickleft_m835/model_2250.pt",
+        "checkpoint": 2250,
+        "actuator": "feetech_hd1910_bam_m6, param set default (sha256 ef2d51adfb1c), firmware P 5.0 D 0",
+        "command_delay_steps_5ms": "0,6",
+        "mass_g": 835,
+        "action_scale_trained": 1.0,
+        "trained": "2026-11-25/26"
+      },
+      "entry_pose": "standing",
+      "action_scale": 1.0
+    },
+    {
+      "file": "ball_kick_right.onnx",
+      "name": "kick_right",
+      "kind": "episodic",
+      "duration_s": 1.5,
+      "chain": false,
+      "description": "HD1910 right-foot kick. Trained in 5 s episodes; 1.5 s window is a conservative guess, not measured.",
+      "command": {
+        "encoding": "constant",
+        "idle": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "twist": "unused (zeros)",
+        "head": "unused (zeros)",
+        "body": "unused (zeros)"
+      },
+      "sha256": "fc936268fd194b5d7ef2d33a074565423b7f82dd13e3d661dbbb55ee8e3b9c47",
+      "training": {
+        "task_id": "Mjlab-BallKick-Flat-MicroDuck",
+        "repo": "pollen-robotics/microduck_rl",
+        "commit": "8d0db7491",
+        "adaptation": "microduck-training src/microduck_hd1910 (local; HEAD bc1a431, working tree not clean at training time)",
+        "run": "logs/rsl_rl/hd1910_ball_kick_right/2026-11-26_11-45-41_kickright_m835/model_2499.pt",
+        "checkpoint": 2499,
+        "actuator": "feetech_hd1910_bam_m6, param set default (sha256 ef2d51adfb1c), firmware P 5.0 D 0",
+        "command_delay_steps_5ms": "0,6",
+        "mass_g": 835,
+        "action_scale_trained": 1.0,
+        "trained": "2026-11-25/26"
+      },
+      "entry_pose": "standing",
+      "action_scale": 1.0
+    }
+  ]
+}

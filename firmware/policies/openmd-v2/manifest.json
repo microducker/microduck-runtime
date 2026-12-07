@@ -1,0 +1,194 @@
+{
+  "schema_version": 2,
+  "model_api": 1,
+  "obs_len": 61,
+  "action_len": 14,
+  "robot": {
+    "model": "microduck",
+    "servos": "hd1910",
+    "control_hz": 50
+  },
+  "set": "openmd-v2",
+  "description": "JoyandAI OpenMD V2 policies (Apache-2.0, JoyandAI/microduck_rl f8edf071, policies/), weights unchanged, renamed to the robotd slot defaults. Trained on JoyandAI's OpenMD V2 model with HD-1910 m6, not on our 835 g official-geometry model. Skill timings are the official published defaults, which JoyandAI's runtime also uses. NOT for XL330 robots.",
+  "policies": [
+    {
+      "file": "velstand.onnx",
+      "kind": "perpetual",
+      "slot": "walk",
+      "description": "OpenMD V2 walk (VelStand): walks on a twist, stands at zero, gets up after a fall. JoyandAI runs it with stand = none.",
+      "command": {
+        "encoding": "constant",
+        "twist": "vx, vy (m/s), vyaw (rad/s)",
+        "head": "offsets from home",
+        "body": "z, roll, pitch"
+      },
+      "sha256": "cbf00b8e79cddbfc7ed1f4c94d44e5a83963fb4d9e06b8feabe37e9763630801",
+      "training": {
+        "repo": "JoyandAI/microduck_rl",
+        "commit": "f8edf0711810d577db73bc202fdcd2126debd023",
+        "license": "Apache-2.0",
+        "actuator": "HD-1910 BAM m6 (Luwu), firmware P 5, D not modelled; vin 7.1-7.9 V",
+        "command_delay_steps_5ms": "4,7",
+        "mjcf": "OpenMD V2 (JoyandAI structure), not the official MicroDuck geometry",
+        "task_id": "Mjlab-VelStand-Flat-Backlash-OpenMD-V2",
+        "run": "model_30000.pt",
+        "source_file": "OpenMD_v2_walk.onnx",
+        "action_feedback": "effective_action (clipped action; equals the raw action unless a joint limit is hit)"
+      },
+      "entry_pose": "standing"
+    },
+    {
+      "file": "alpha_sitstand.onnx",
+      "name": "sitstand",
+      "kind": "scripted",
+      "ramp_s": 2.5,
+      "unwind_s": 1.5,
+      "description": "OpenMD V2 sit <-> stand on a posture flag. Timings: official defaults.",
+      "command": {
+        "encoding": "posture_flag",
+        "sit": 1.0,
+        "stand": 0.0,
+        "slot": "twist.vx",
+        "idle": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "sha256": "3df5540af495bbe200fcfb0622286b47b0e969ff869022ba6e426e3eb51b8da4",
+      "training": {
+        "repo": "JoyandAI/microduck_rl",
+        "commit": "f8edf0711810d577db73bc202fdcd2126debd023",
+        "license": "Apache-2.0",
+        "actuator": "HD-1910 BAM m6 (Luwu), firmware P 5, D not modelled; vin 7.1-7.9 V",
+        "command_delay_steps_5ms": "4,7",
+        "mjcf": "OpenMD V2 (JoyandAI structure), not the official MicroDuck geometry",
+        "task_id": "Mjlab-SitStand-Flat-OpenMD-V2",
+        "run": "model_8000.pt",
+        "source_file": "OpenMD_v2_sitstand.onnx"
+      },
+      "entry_pose": "standing"
+    },
+    {
+      "file": "alpha_ground_pick.onnx",
+      "name": "ground_pick",
+      "kind": "episodic",
+      "duration_s": 2.8,
+      "action_scale": 1.0,
+      "description": "OpenMD V2 ground pick, 4 s cycle handed back at 70% (official defaults).",
+      "command": {
+        "encoding": "phase",
+        "slots": "twist.vx,twist.vy",
+        "period_s": 4.0,
+        "end_phase": 0.7,
+        "idle": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "sha256": "5f90023ad652114725e9d4a962dda1c7053146d31ca448a85431576e145e49dd",
+      "training": {
+        "repo": "JoyandAI/microduck_rl",
+        "commit": "f8edf0711810d577db73bc202fdcd2126debd023",
+        "license": "Apache-2.0",
+        "actuator": "HD-1910 BAM m6 (Luwu), firmware P 5, D not modelled; vin 7.1-7.9 V",
+        "command_delay_steps_5ms": "4,7",
+        "mjcf": "OpenMD V2 (JoyandAI structure), not the official MicroDuck geometry",
+        "task_id": "Mjlab-GroundPick-Flat-OpenMD-V2",
+        "run": "model_12000.pt",
+        "source_file": "OpenMD_v2_ground_pick.onnx"
+      },
+      "entry_pose": "standing"
+    },
+    {
+      "file": "roulade.onnx",
+      "kind": "episodic",
+      "duration_s": 1.0,
+      "chain": true,
+      "action_scale": 1.0,
+      "description": "OpenMD m6 forward roll (2026-10-08). One roll per 1.0 s window, chained while held (official defaults).",
+      "command": {
+        "encoding": "constant",
+        "idle": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "sha256": "3c54f3b3111cbd1792b8b42943a8ff6aadbb88b2a8c61224cfc5a4a6c88a6240",
+      "training": {
+        "repo": "JoyandAI/microduck_rl",
+        "commit": "f8edf0711810d577db73bc202fdcd2126debd023",
+        "license": "Apache-2.0",
+        "actuator": "HD-1910 BAM m6 (Luwu), firmware P 5, D not modelled; vin 7.1-7.9 V",
+        "command_delay_steps_5ms": "4,7",
+        "mjcf": "OpenMD V2 (JoyandAI structure), not the official MicroDuck geometry",
+        "task_id": "roulade (OpenMD m6)",
+        "run": "2026-10-08_02-14-04_openmd-m6-roulade",
+        "source_file": "OpenMD_v2_roulade.onnx"
+      },
+      "entry_pose": "standing"
+    },
+    {
+      "file": "ball_kick_left.onnx",
+      "name": "kick_left",
+      "kind": "episodic",
+      "duration_s": 0.5,
+      "chain": false,
+      "action_scale": 1.0,
+      "description": "OpenMD V2 left kick (sagittal mirror of the right kick).",
+      "command": {
+        "encoding": "constant",
+        "idle": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "sha256": "1dc3c4b7abd33fc07e60d06c70c2451faebe57c942f4b4c77646ff49d03ee124",
+      "training": {
+        "repo": "JoyandAI/microduck_rl",
+        "commit": "f8edf0711810d577db73bc202fdcd2126debd023",
+        "license": "Apache-2.0",
+        "actuator": "HD-1910 BAM m6 (Luwu), firmware P 5, D not modelled; vin 7.1-7.9 V",
+        "command_delay_steps_5ms": "4,7",
+        "mjcf": "OpenMD V2 (JoyandAI structure), not the official MicroDuck geometry",
+        "task_id": "Mjlab-BallKick-Flat-Left-OpenMD-V2",
+        "run": "model_4000.pt",
+        "source_file": "OpenMD_v2_kick_left.onnx"
+      },
+      "entry_pose": "standing"
+    },
+    {
+      "file": "ball_kick_right.onnx",
+      "name": "kick_right",
+      "kind": "episodic",
+      "duration_s": 0.5,
+      "chain": false,
+      "action_scale": 1.0,
+      "description": "OpenMD V2 right kick.",
+      "command": {
+        "encoding": "constant",
+        "idle": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "sha256": "fe309af667dc2684fa1704fbf4a2483b7d16967758404de047fead13fa3eb588",
+      "training": {
+        "repo": "JoyandAI/microduck_rl",
+        "commit": "f8edf0711810d577db73bc202fdcd2126debd023",
+        "license": "Apache-2.0",
+        "actuator": "HD-1910 BAM m6 (Luwu), firmware P 5, D not modelled; vin 7.1-7.9 V",
+        "command_delay_steps_5ms": "4,7",
+        "mjcf": "OpenMD V2 (JoyandAI structure), not the official MicroDuck geometry",
+        "task_id": "Mjlab-BallKick-Flat-Right-OpenMD-V2",
+        "run": "model_4000.pt",
+        "source_file": "OpenMD_v2_kick_right.onnx"
+      },
+      "entry_pose": "standing"
+    }
+  ]
+}

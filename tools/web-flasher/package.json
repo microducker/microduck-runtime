@@ -1,0 +1,22 @@
+{
+  "name": "microduck-web-flasher",
+  "private": true,
+  "version": "0.1.0",
+  "description": "MicroDuck workbench: find the servo bus, install the firmware and use a shell on the robot over ADB, from the browser (WebUSB).",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/adb.js --bundle --format=esm --target=chrome110 --minify --outfile=vendor/adb.bundle.js && esbuild src/term.js --bundle --format=esm --target=chrome110 --minify --outfile=vendor/term.bundle.js && cp node_modules/@xterm/xterm/css/xterm.css vendor/xterm.css",
+    "serve": "python3 -m http.server 8765 --bind 127.0.0.1"
+  },
+  "dependencies": {
+    "@yume-chan/adb": "2.6.4",
+    "@yume-chan/adb-credential-web": "2.1.0",
+    "@yume-chan/adb-daemon-webusb": "2.3.2",
+    "@yume-chan/stream-extra": "2.6.1",
+    "@xterm/xterm": "6.0.0",
+    "@xterm/addon-fit": "0.11.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.10"
+  }
+}
